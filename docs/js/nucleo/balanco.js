@@ -1,0 +1,343 @@
+// Balanço hídrico por minibacia — mesma lógica do notebook do Colab, agora no navegador.
+import { distanciaAoPoligono, quadriculaDoPonto, quadriculasDaCaixa } from './geometria.js';
+import { ErroDeNegocio } from './dados.js';
+import { Regras, normalizar } from './regras.js';
+
+export const RAIO_MAX_M = 100;
+
+const alerta = (nivel, titulo, detalhe = '') => ({ nivel, titulo, detalhe });
+const soDigitos = (v) => String(v ?? '').replace(/\D/g, '');
+const arred = (v, casas) => (v === null || v === undefined || !Number.isFinite(v) ? null : Number(v.toFixed(casas)));
+const numeroOuNulo = (v) => {
+  const n = Number(String(v ?? '').trim().replace(',', '.'));
+  return String(v ?? '').trim() === '' || !Number.isFinite(n) ? null : n;
+};
+const rotulo = (dic, i) => (dic[i] ? dic[i][0] : '');
+
+export function validarParametros(p, indice) {
+  const lat = numeroOuNulo(p.latitude), lon = numeroOuNulo(p.longitude);
+  if (lat === null || lon === null) {
+    throw new ErroDeNegocio('Informe latitude e longitude em graus decimais (ex.: -29.6073 e -56.4926).');
+  }
+  if (Math.abs(lat) > 90 || Math.abs(lon) > 180) throw new ErroDeNegocio('Coordenadas fora do intervalo válido.');
+  if (lat >= -58 && lat <= -48 && lon >= -35 && lon <= -26) {
+    throw new ErroDeNegocio('Latitude e longitude parecem estar invertidas.');
+  }
+  const criterio = p.criterio_minibacia || 'contem';
+  if (!['contem', 'maior_area'].includes(criterio)) throw new ErroDeNegocio('Critério de minibacia inválido.');
+  const raio = numeroOuNulo(p.raio_candidatas_m) ?? 50;
+  const tolerancia = numeroOuNulo(p.tolerancia_m) ?? 10;
+  if (raio < 0 || raio > RAIO_MAX_M) throw new ErroDeNegocio(`O raio de candidatas deve estar entre 0 e ${RAIO_MAX_M} m.`);
+  const tolMax = indice.raio_pares_m;
+  if (tolerancia < 0 || tolerancia > tolMax) {
+    throw new ErroDeNegocio(`A tolerância deve estar entre 0 e ${tolMax} m (limite dos dados pré-processados).`);
+  }
+  const manual = numeroOuNulo(p.minibacia_manual);
+  return { lat, lon, criterio, raio, tolerancia, manual: manual === null ? null : Math.round(manual), processo: String(p.processo || '').trim() };
+}
+
+/** Candidatas por distância: devolve { bacia: Map(idx -> [{row, dist, contem, f}]) } a partir da quadrícula do ponto. */
+async function acharCandidatas(repo, indice, p) {
+  const [ix, iy] = quadriculaDoPonto(p.lon, p.lat, indice.grade);
+  const feicoes = await repo.quadricula(ix, iy);
+  const porBacia = new Map();
+  for (const f of feicoes) {
+    const { dist, contem } = distanciaAoPoligono(p.lon, p.lat, f.polys);
+    if (dist <= p.raio) {
+      if (!porBacia.has(f.b)) porBacia.set(f.b, []);
+      porBacia.get(f.b).push({ row: f.row, dist, contem, f });
+    }
+  }
+  return porBacia;
+}
+
+function escolherMinibacia(cand, tab, criterio, manual) {
+  if (manual !== null) return manual;
+  if (criterio === 'maior_area') {
+    let melhor = cand[0];
+    for (const c of cand) if ((tab.area[c.row] ?? -Infinity) > (tab.area[melhor.row] ?? -Infinity)) melhor = c;
+    return tab.mini[melhor.row];
+  }
+  const contem = cand.filter((c) => c.contem);
+  const base = contem.length ? contem : [...cand].sort((a, b) => a.dist - b.dist);
+  return tab.mini[base[0].row];
+}
+
+export async function calcularBalanco(params, repo, regrasJson, aoProgredir = () => {}) {
+  const indice = await repo.indice();
+  const dic = await repo.dic();
+  const p = validarParametros(params, indice);
+  const regras = new Regras(regrasJson);
+  const alertas = [];
+  const tolDm = Math.floor(p.tolerancia * 10 + 1e-9);
+
+  // 1) Bacia e minibacia -------------------------------------------------------
+  aoProgredir('Localizando a minibacia…');
+  const porBacia = await acharCandidatas(repo, indice, p);
+  const idxBacias = [...porBacia.keys()].filter((b) => indice.bacias.some((x) => x.idx === b)).sort((a, b) => a - b);
+  if (!idxBacias.length) {
+    throw new ErroDeNegocio(`Ponto fora das bacias (nenhuma minibacia a até ${p.raio} m). Confira as coordenadas ou aumente o raio.`);
+  }
+  const infoBacia = indice.bacias.find((x) => x.idx === idxBacias[0]);
+  const cand = porBacia.get(idxBacias[0]).sort((a, b) => a.row - b.row);
+  aoProgredir(`Baixando a tabela da bacia ${infoBacia.nome}…`);
+  const tab = await repo.bacia(infoBacia.cod);
+
+  const mini = escolherMinibacia(cand, tab, p.criterio, p.manual);
+  const minisCand = new Set(cand.map((c) => tab.mini[c.row]));
+  if (minisCand.size > 1 && p.manual === null) {
+    alertas.push(alerta('aviso', `Ponto próximo ao limite entre ${minisCand.size} minibacias`,
+      `Foi usada a minibacia ${mini} (critério: '${p.criterio}'). O resultado depende dessa escolha: confira a posição ` +
+      "do ponto no SIOUT/QGIS e, se necessário, force a minibacia na aba 'Minibacias candidatas'."));
+  }
+
+  const linhasMini = tab.porMini.get(mini);
+  if (!linhasMini) throw new ErroDeNegocio(`A minibacia ${mini} não existe na bacia ${infoBacia.nome}.`);
+  const infoCand = new Map(cand.map((c) => [c.row, c]));
+  const ordenadas = [...linhasMini].sort((a, b) => {
+    const ca = infoCand.get(a), cb = infoCand.get(b);
+    const contemA = ca?.contem ? 1 : 0, contemB = cb?.contem ? 1 : 0;
+    if (contemA !== contemB) return contemB - contemA;
+    return (ca?.dist ?? Infinity) - (cb?.dist ?? Infinity);
+  });
+  const linha = ordenadas[0];
+  if (!infoCand.has(linha)) {
+    alertas.push(alerta('aviso', `A minibacia ${mini} não está junto ao ponto informado`,
+      'Foi usada a primeira feição dessa minibacia na base. Confira se o código foi digitado corretamente.'));
+  }
+  const qrefs = [...new Set(linhasMini.map((r) => tab.qref[r]).filter((v) => v !== null).map((v) => arred(v, 6)))];
+  if (linhasMini.length > 1 && qrefs.length > 1) {
+    alertas.push(alerta('aviso', `A minibacia ${mini} está dividida em ${linhasMini.length} feições com Qref01 diferentes`,
+      `Valores: ${qrefs.sort((a, b) => a - b).map((v) => `${v} m³/s`).join('; ')}. Foi usada a feição mais próxima do ponto ` +
+      `(Qref01 = ${arred(tab.qref[linha], 6)} m³/s). Vale confirmar com a equipe responsável pela base hidrológica qual feição é a correta.`));
+  }
+
+  // 2) Área a montante (busca em largura no grafo de drenagem) ----------------
+  const vistas = new Set();
+  const fila = [mini];
+  while (fila.length) {
+    const atual = fila.shift();
+    if (vistas.has(atual)) continue;
+    vistas.add(atual);
+    for (const m of tab.montantes.get(atual) ?? []) fila.push(m);
+  }
+  const linhasMontante = new Set();
+  let caixa = [Infinity, Infinity, -Infinity, -Infinity];
+  for (const m of vistas) {
+    for (const r of tab.porMini.get(m) ?? []) {
+      linhasMontante.add(r);
+      caixa = [Math.min(caixa[0], tab.bb[4 * r] / 100), Math.min(caixa[1], tab.bb[4 * r + 1] / 100),
+        Math.max(caixa[2], tab.bb[4 * r + 2] / 100), Math.max(caixa[3], tab.bb[4 * r + 3] / 100)];
+    }
+  }
+
+  // 3) Usos dentro da área ------------------------------------------------------
+  aoProgredir('Somando os usos…');
+  const u = await repo.usos(infoBacia.cod);
+  const menorDist = (pr) => {
+    let m = Infinity;
+    for (let i = 0; i < pr.length; i += 2) if (vistas.has(pr[i]) && pr[i + 1] < m) m = pr[i + 1];
+    return m;
+  };
+  const tabelas = regras.tabelasSiout(dic.siout);
+  const S = u.siout, F = u.fisicas;
+  const usos = [];
+  const contagemArea = { iv: new Array(dic.siout.iv.length).fill(0), fo: new Array(dic.siout.fo.length).fill(0), st: new Array(dic.siout.st.length).fill(0) };
+  let nAreaS = 0, recIv = 0, recFo = 0, recSt = 0, nSelS = 0;
+
+  for (let k = 0; k < S.id.length; k++) {
+    const d = menorDist(S.pr[k]);
+    if (d > tolDm) continue;
+    nAreaS++;
+    contagemArea.iv[S.iv[k]]++; contagemArea.fo[S.fo[k]]++; contagemArea.st[S.st[k]]++;
+    const okI = tabelas.iv[S.iv[k]], okF = tabelas.fo[S.fo[k]], okS = tabelas.st[S.st[k]];
+    if (!okI) recIv++;
+    if (!okF) recFo++;
+    if (!okS) recSt++;
+    if (okI && okF && okS) {
+      nSelS++;
+      usos.push({
+        origem_balanco: 'Consulta SIOUT', id_balanco: S.id[k], 'Número do cadastro': S.id[k],
+        Classificação: rotulo(dic.siout.cl, S.cl[k]), 'Tipo de Intervenção': rotulo(dic.siout.iv, S.iv[k]),
+        'Tipo da Fonte de Captação': rotulo(dic.siout.fo, S.fo[k]), Status: rotulo(dic.siout.st, S.st[k]),
+        'Categoria de Status': regras.categoria(normalizar(rotulo(dic.siout.st, S.st[k]))),
+        'Vazão média': S.vm[k], 'Vazão janeiro': S.vj[k],
+        vazao_media_balanco: S.vm[k], vazao_janeiro_balanco: S.vj[k],
+        incluido_por_tolerancia: d > 0, Latitude: S.la[k], Longitude: S.lo[k],
+        _unidade: S.un[k] ? rotulo(dic.siout.un, S.un[k] - 1) : null,
+      });
+    }
+  }
+  let nAreaF = 0, nSelF = 0;
+  for (let k = 0; k < F.id.length; k++) {
+    const d = menorDist(F.pr[k]);
+    if (d > tolDm) continue;
+    nAreaF++;
+    const deferido = normalizar(rotulo(dic.fisicas.st, F.st[k])) === 'deferido';
+    if (deferido && F.vm[k] !== null) {
+      nSelF++;
+      usos.push({
+        origem_balanco: 'Portaria física', id_balanco: F.id[k], Processo: F.id[k],
+        Tipo: rotulo(dic.fisicas.ti, F.ti[k]), Classificação: rotulo(dic.fisicas.cl, F.cl[k]),
+        Status: rotulo(dic.fisicas.st, F.st[k]), Vazão: F.vm[k], 'Unidade de vazão': rotulo(dic.fisicas.un, F.un[k] ? F.un[k] - 1 : 0) || 'm³/s',
+        Finalidade: rotulo(dic.fisicas.fi, F.fi[k]), Município: rotulo(dic.fisicas.mu, F.mu[k]),
+        Bacia: rotulo(dic.fisicas.ba, F.ba[k]), 'Recurso hidríco': rotulo(dic.fisicas.re, F.re[k]),
+        vazao_media_balanco: F.vm[k], vazao_janeiro_balanco: F.vm[k],
+        incluido_por_tolerancia: d > 0, Latitude: F.la[k], Longitude: F.lo[k],
+        _unidade: F.un[k] ? rotulo(dic.fisicas.un, F.un[k] - 1) : null,
+      });
+    }
+  }
+
+  const nTol = usos.filter((x) => x.incluido_por_tolerancia).length;
+  if (nTol) {
+    alertas.push(alerta('info', `${nTol} uso(s) incluído(s) apenas pela tolerância de ${p.tolerancia} m`,
+      "Veja a coluna 'Só pela tolerância' nas tabelas de usos."));
+  }
+  alertas.push(alerta('info', `${nAreaS + nAreaF} registros no perímetro; ${usos.length} entram no balanço`,
+    `Consulta SIOUT: ${nAreaS} no perímetro, ${nSelS} aceitos (recusados por tipo de intervenção: ${recIv}; por fonte de captação: ${recFo}; ` +
+    `por status: ${recSt} — critérios não são excludentes). Portarias físicas: ${nAreaF} no perímetro, ${nSelF} aceitas.`));
+  const naoMap = regras.naoMapeados(dic.siout, contagemArea);
+  for (const [campo, valores] of Object.entries(naoMap)) {
+    alertas.push(alerta('aviso', `Valores de '${campo}' sem regra definida (tratados como excluídos)`,
+      `${valores.map(([v, n]) => `${v} (${n})`).join('; ')}. Ajuste em 'Regras de seleção' se necessário.`));
+  }
+  const semVazao = usos.filter((x) => x.vazao_janeiro_balanco === null).length;
+  if (semVazao) {
+    alertas.push(alerta('aviso', `${semVazao} uso(s) sem vazão de janeiro informada`, "Contam em 'Total de usos', mas entram com vazão 0 na soma."));
+  }
+  const unid = usos.filter((x) => x._unidade);
+  if (unid.length) {
+    alertas.push(alerta('aviso', `${unid.length} uso(s) com unidade de vazão diferente de m³/s`,
+      `O valor foi somado como m³/s (igual ao notebook): ${unid.map((x) => `${x.id_balanco} (vazão ${x.vazao_media_balanco}, unidade ${x._unidade})`).join('; ')}. Confira na portaria.`));
+  }
+
+  // 4) Resumo --------------------------------------------------------------------
+  const qref01 = tab.qref[linha], perc = tab.perc[linha];
+  const outorgavel = qref01 !== null && perc !== null ? qref01 * perc : null;
+  const soma = (campo) => usos.reduce((t, x) => t + (x[campo] ?? 0), 0);
+  const media = soma('vazao_media_balanco'), janeiro = soma('vazao_janeiro_balanco');
+  const ok = outorgavel !== null && outorgavel !== 0;
+  if (!ok) alertas.push(alerta('erro', 'Vazão outorgável não pôde ser calculada', 'Qref01 ou perc_out ausentes/zerados na minibacia selecionada.'));
+  const resumoBruto = {
+    '1. Bacia Hidrográfica': infoBacia.nome,
+    '2. Minibacia selecionada': mini,
+    '3. Área de Drenagem da Minibacia selecionada (km²)': tab.area[linha],
+    '4. Vazão de referência (Q90/Q95)': tab.qpad_dic[tab.qpad[linha]],
+    '5. Percentual Outorgável (%)': perc !== null ? perc * 100 : null,
+    '6. Vazão de referência (Qref01) (m³/s)': qref01,
+    '7. Vazão Outorgável na Minibacia (m³/s)': outorgavel,
+    '8. Total de Usos Considerados': usos.length,
+    '9. Vazão total média demandada nas bacias a montante (m³/s)': media,
+    '10. Diferença entre Qoutorgável e demanda média (m³/s)': outorgavel !== null ? outorgavel - media : null,
+    '11. Comprometimento da vazão outorgável pela demanda média (%)': ok ? (media / outorgavel) * 100 : null,
+    '12. Vazão total demandada nas bacias a montante em janeiro (m³/s)': janeiro,
+    '13. Comprometimento da Vazão Outorgável pela demanda de jan (%)': ok ? (janeiro / outorgavel) * 100 : null,
+    '14. Diferença entre vazão outorgável e demanda em janeiro (m³/s)': outorgavel !== null ? outorgavel - janeiro : null,
+  };
+  const resumo = {};
+  for (const [k, v] of Object.entries(resumoBruto)) {
+    resumo[k] = typeof v === 'number' && !k.startsWith('2.') && !k.startsWith('8.') ? arred(v, k.includes('(%)') ? 2 : 6) : v;
+  }
+
+  // 5) Diagnóstico (opcional) -----------------------------------------------------
+  const diag = p.processo ? await diagnosticar(p.processo, { repo, dic, regras, tabelas, S, F, menorDist, tolDm }) : null;
+  if (diag && !diag.localizado) {
+    alertas.push(alerta('aviso', `Processo ${p.processo} não localizado entre os usos desta bacia`,
+      'Confira o número. Ele também pode estar fora da bacia, sem coordenadas ou a consulta SIOUT pode estar desatualizada.'));
+  }
+
+  // 6) Tabelas e dados para o mapa ---------------------------------------------------
+  const melhorPorMini = new Map();
+  for (const c of cand) {
+    const m = tab.mini[c.row], atual = melhorPorMini.get(m);
+    if (!atual || (c.contem && !atual.contem) || (c.contem === atual.contem && c.dist < atual.dist)) melhorPorMini.set(m, c);
+  }
+  const candidatas = [...melhorPorMini.entries()].map(([m, c]) => ({
+    Mini: m, MiniJus: tab.jus[c.row] >= 0 ? tab.jus[c.row] : null, AreaDren: tab.area[c.row], Qref01: tab.qref[c.row],
+    distancia_m: arred(c.dist, 1), contem_ponto: c.contem, usada: m === mini,
+  })).sort((a, b) => a.distancia_m - b.distancia_m);
+
+  const pontos = usos.map((x) => ({
+    lat: x.Latitude, lon: x.Longitude, id: x.id_balanco, origem: x.origem_balanco, vazao_janeiro: x.vazao_janeiro_balanco,
+    descricao: x['Tipo de Intervenção'] ?? x.Tipo ?? null, tolerancia: x.incluido_por_tolerancia,
+  }));
+  const quase = (x) => x;
+  return {
+    resumo, alertas, candidatas,
+    usos_siout: usos.filter((x) => x.origem_balanco === 'Consulta SIOUT').map(quase),
+    usos_fisicos: usos.filter((x) => x.origem_balanco === 'Portaria física'),
+    diagnostico: diag,
+    gerado_em: indice.gerado_em, consulta_siout_em: indice.consulta_siout_em,
+    mapa: {
+      ponto: { lat: p.lat, lon: p.lon }, usos: pontos, caixa,
+      processo: diag ? [...diag.siout, ...diag.fisicas].filter((x) => x.lat !== null).map((x) => ({ lat: x.lat, lon: x.lon, id: x.cadastro ?? x.processo, entra: x.entra })) : [],
+      candidatas: cand.map((c) => c.f.polys),
+      inicial: infoCand.has(linha) ? infoCand.get(linha).f.polys : null,
+    },
+    _montante: { idxBacia: infoBacia.idx, linhas: linhasMontante, caixa },
+  };
+}
+
+async function diagnosticar(numero, { dic, regras, tabelas, S, F, menorDist, tolDm, repo }) {
+  const alvo = soDigitos(numero);
+  const res = { processo: numero, siout: [], fisicas: [], localizado: false };
+  if (!alvo) return res;
+  const posicao = (d) => {
+    if (d === 0) return ['DENTRO da área a montante', null];
+    if (d <= tolDm) return [`no limite da área (a ${(d / 10).toFixed(1)} m); incluído pela tolerância`, null];
+    const t = Number.isFinite(d) ? `FORA da área a montante (a ${(d / 10).toFixed(1)} m do limite)` : 'FORA da área a montante (a mais de 50 m do limite)';
+    return [t, t];
+  };
+  for (let k = 0; k < S.id.length; k++) {
+    if (soDigitos(S.id[k]) !== alvo) continue;
+    const motivos = [];
+    const iv = rotulo(dic.siout.iv, S.iv[k]), fo = rotulo(dic.siout.fo, S.fo[k]), st = rotulo(dic.siout.st, S.st[k]);
+    if (!tabelas.iv[S.iv[k]]) motivos.push(`tipo de intervenção excluído ou não mapeado: '${iv}'`);
+    if (!tabelas.fo[S.fo[k]]) motivos.push(`fonte de captação excluída ou não mapeada: '${fo}'`);
+    if (!tabelas.st[S.st[k]]) motivos.push(`status excluído ou não mapeado: '${st}' (categoria: ${regras.categoria(normalizar(st))})`);
+    const [situacao, motivo] = posicao(menorDist(S.pr[k]));
+    if (motivo) motivos.push(motivo);
+    res.siout.push({ cadastro: S.id[k], intervencao: iv, fonte: fo, status: st, lat: S.la[k], lon: S.lo[k], situacao, entra: !motivos.length, motivos });
+  }
+  for (let k = 0; k < F.id.length; k++) {
+    if (soDigitos(F.id[k]) !== alvo) continue;
+    const motivos = [];
+    const st = rotulo(dic.fisicas.st, F.st[k]);
+    if (normalizar(st) !== 'deferido') motivos.push(`status diferente de 'deferido': '${st}'`);
+    if (F.vm[k] === null) motivos.push('vazão ausente ou inválida');
+    const [situacao, motivo] = posicao(menorDist(F.pr[k]));
+    if (motivo) motivos.push(motivo);
+    res.fisicas.push({ processo: F.id[k], nome: null, status: st, lat: F.la[k], lon: F.lo[k], situacao, entra: !motivos.length, motivos });
+  }
+  for (const [origem, id, st] of await repo.semCoordenadas()) {
+    if (soDigitos(id) !== alvo) continue;
+    const item = { situacao: null, entra: false, motivos: ['coordenadas ausentes ou inválidas'], lat: null, lon: null, status: st };
+    if (origem === 0) res.siout.push({ cadastro: id, intervencao: '—', fonte: '—', ...item });
+    else res.fisicas.push({ processo: id, nome: null, ...item });
+  }
+  res.localizado = res.siout.length + res.fisicas.length > 0;
+  return res;
+}
+
+/**
+ * Baixa, quadrícula por quadrícula, os polígonos da área a montante. Chama aoQuadricula(polígonos)
+ * a cada quadrícula pronta (para o mapa ir se preenchendo). Devolve o número de quadrículas.
+ */
+export async function carregarAreaMontante(repo, resultado, aoQuadricula, simultaneas = 6) {
+  const indice = await repo.indice();
+  const { idxBacia, linhas, caixa } = resultado._montante;
+  const lista = quadriculasDaCaixa(caixa, indice.grade);
+  let proximo = 0;
+  async function trabalhador() {
+    while (proximo < lista.length) {
+      const [ix, iy] = lista[proximo++];
+      const feicoes = await repo.quadricula(ix, iy);
+      const polis = [];
+      for (const f of feicoes) if (f.b === idxBacia && linhas.has(f.row)) polis.push(...f.polys);
+      if (polis.length) aoQuadricula(polis, proximo, lista.length);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(simultaneas, lista.length) }, trabalhador));
+  return lista.length;
+}

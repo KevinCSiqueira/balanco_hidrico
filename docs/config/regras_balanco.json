@@ -1,0 +1,80 @@
+{
+  "intervencoes": {
+    "Bombeamento": true,
+    "Canal de derivação por gravidade": true,
+    "Canal de drenagem": true,
+    "Derivação por gravidade": true,
+    "Tubulação por gravidade": true,
+    "Adução para aproveitamento hidrelétrico": false,
+    "Cadastro apenas da barragem": false,
+    "Cadastro apenas do açude": false,
+    "Cadastro apenas do canal": false,
+    "Canalização do curso d'água": false,
+    "Dessedentação animal direta em curso d’água": false,
+    "Dique": false,
+    "Obra de proteção do leito de curso d'água": false,
+    "Remoção de material do leito de curso d'água": false,
+    "Retificação de curso d'água": false,
+    "Travessia/ponte/ancoradouro/porto": false,
+    "Poço de monitoramento": false,
+    "Poço de pequeno diâmetro": false,
+    "Poço escavado": false,
+    "Poço ponteira": false,
+    "Poço tubular": false,
+    "Rebaixamento de nível de água subterrânea": false
+  },
+  "fontes": {
+    "Barragem de nível": true,
+    "Estuário": true,
+    "Nascente": true,
+    "Rio ou curso d'água intermitente": true,
+    "Rio ou curso d'água perene": true,
+    "Canal": false,
+    "Açude": false,
+    "Barragem de acumulação": false,
+    "Lago natural ou lagoa": false,
+    "Sem captação": false,
+    "Água subterrânea": false,
+    "Rede pública": false,
+    "Rede privada": false
+  },
+  "status_categorias": {
+    "Aguardando análise": [
+      "Aguardando análise",
+      "Aguardando alterações de dados inconsistentes",
+      "Aguardando verificação de inconsistências das intervenções"
+    ],
+    "Em análise": [
+      "Em análise",
+      "Aguardando formalização de documentos"
+    ],
+    "Não regularizado": [
+      "Concluído",
+      "Concluído - Aguardando aprovação",
+      "Desativado",
+      "Em andamento",
+      "Indeferida",
+      "Indeferido",
+      "Realizado em desacordo com as normas",
+      "Realizado sem autorização",
+      "Revogado",
+      "Aguardando pagamento da guia"
+    ],
+    "Regularizado": [
+      "Alvará de conclusão concedido",
+      "Alvará de conclusão de reforma estrutural concedido",
+      "Alvará de regularização concedida",
+      "Aprovado",
+      "Autorização para construção/reforma concedida",
+      "Certidão de dispensa de autorização para construção/reforma concedida",
+      "Concedida",
+      "Concedida com autorização para continuidade da obra"
+    ]
+  },
+  "categorias_aceitas": {
+    "Aguardando análise": true,
+    "Em análise": true,
+    "Regularizado": true,
+    "Não regularizado": false
+  }
+}

@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Balanço hídrico por minibacia – DIOUT</title>
+  <link rel="stylesheet" href="vendor/leaflet/leaflet.css">
+  <link rel="stylesheet" href="css/estilo.css">
+</head>
+<body>
+  <header class="topo">
+    <h1>Balanço hídrico <span>· por minibacia</span></h1>
+    <div id="status-dados" class="status-dados"></div>
+  </header>
+
+  <div class="layout">
+    <aside class="painel">
+      <form id="form-balanco" autocomplete="off">
+        <h2>Ponto de simulação</h2>
+        <label>Latitude
+          <input id="latitude" type="text" inputmode="decimal" placeholder="-29.6073" required>
+        </label>
+        <label>Longitude
+          <input id="longitude" type="text" inputmode="decimal" placeholder="-56.4926" required>
+        </label>
+        <p class="dica">Digite as coordenadas (ponto ou vírgula decimal) ou clique no mapa.</p>
+        <label>Processo a diagnosticar <small>(opcional)</small>
+          <input id="processo" type="text" placeholder="2026/021.679">
+        </label>
+
+        <details>
+          <summary>Parâmetros avançados</summary>
+          <label>Critério de escolha da minibacia
+            <select id="criterio">
+              <option value="contem">Minibacia que contém o ponto</option>
+              <option value="maior_area">Maior área de drenagem entre as candidatas</option>
+            </select>
+          </label>
+          <label>Raio para listar candidatas (m, até 100)
+            <input id="raio" type="number" min="0" max="100" step="1" value="50">
+          </label>
+          <label>Tolerância na borda da área (m, até 50)
+            <input id="tolerancia" type="number" min="0" max="50" step="1" value="10">
+          </label>
+          <label>Forçar minibacia (código Mini)
+            <input id="minibacia-manual" type="number" min="1" step="1" placeholder="automática">
+          </label>
+        </details>
+
+        <button id="btn-calcular" type="submit" class="primario">Calcular balanço</button>
+        <div id="mensagem" class="mensagem" role="status"></div>
+      </form>
+
+      <details class="regras">
+        <summary>Regras de seleção dos usos</summary>
+        <div id="regras-conteudo"></div>
+        <button id="btn-salvar-regras" type="button">Salvar neste navegador</button>
+        <button id="btn-restaurar-regras" type="button">Restaurar padrão</button>
+      </details>
+    </aside>
+
+    <main class="centro">
+      <div id="mapa" aria-label="Mapa"></div>
+
+      <section class="resultados">
+        <nav class="abas" id="abas">
+          <button data-aba="resumo" class="ativa">Resumo</button>
+          <button data-aba="alertas">Alertas <span id="badge-alertas" class="badge" hidden></span></button>
+          <button data-aba="siout">Usos SIOUT</button>
+          <button data-aba="fisicas">Portarias físicas</button>
+          <button data-aba="candidatas">Minibacias candidatas</button>
+          <button data-aba="diagnostico">Diagnóstico</button>
+          <button data-aba="qualidade">Qualidade dos dados</button>
+          <span class="espaco"></span>
+          <span id="exportar" class="exportar" hidden>
+            <a id="exp-xlsx" href="#">Excel</a>
+            <a id="exp-resumo" href="#">Resumo CSV</a>
+            <a id="exp-usos" href="#">Usos CSV</a>
+          </span>
+        </nav>
+        <div class="paineis">
+          <div id="aba-resumo" class="aba ativa"><p class="vazio">Informe o ponto e clique em “Calcular balanço”.</p></div>
+          <div id="aba-alertas" class="aba"></div>
+          <div id="aba-siout" class="aba"></div>
+          <div id="aba-fisicas" class="aba"></div>
+          <div id="aba-candidatas" class="aba"></div>
+          <div id="aba-diagnostico" class="aba"></div>
+          <div id="aba-qualidade" class="aba"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="vendor/leaflet/leaflet.js"></script>
+  <script src="vendor/xlsx/xlsx.full.min.js"></script>
+  <script type="module" src="js/principal.js"></script>
+</body>
+</html>

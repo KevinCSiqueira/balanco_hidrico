@@ -1,0 +1,95 @@
+:root {
+  --fundo: #f4f6f8; --painel: #ffffff; --borda: #d9dee4; --texto: #1d2733; --suave: #5c6b7a;
+  --azul: #0b5cab; --azul-escuro: #084782; --verde: #1b7f4b; --vermelho: #b3261e; --ambar: #a15c00;
+  --raio: 8px;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { font: 14px/1.45 "Segoe UI", system-ui, sans-serif; color: var(--texto); background: var(--fundo);
+       display: flex; flex-direction: column; }
+
+.topo { background: var(--azul-escuro); color: #fff; padding: 10px 18px; display: flex;
+        align-items: center; justify-content: space-between; gap: 12px; }
+.topo h1 { font-size: 17px; margin: 0; font-weight: 600; }
+.topo h1 span { font-weight: 400; opacity: .8; }
+.status-dados { font-size: 12px; opacity: .9; }
+
+.layout { flex: 1; min-height: 0; display: grid; grid-template-columns: 310px 1fr; }
+.painel { background: var(--painel); border-right: 1px solid var(--borda); padding: 14px; overflow-y: auto; }
+.painel h2 { font-size: 14px; margin: 0 0 8px; }
+.painel label { display: block; font-size: 12px; font-weight: 600; color: var(--suave); margin: 10px 0 0; }
+.painel input, .painel select { display: block; width: 100%; margin-top: 3px; padding: 7px 9px; font: inherit;
+  color: var(--texto); border: 1px solid var(--borda); border-radius: 6px; background: #fff; }
+.painel input:focus, .painel select:focus, button:focus-visible { outline: 2px solid var(--azul); outline-offset: 1px; }
+.dica { font-size: 12px; color: var(--suave); margin: 6px 0 0; }
+small { font-weight: 400; }
+details { margin-top: 12px; border-top: 1px solid var(--borda); padding-top: 8px; }
+summary { cursor: pointer; font-weight: 600; font-size: 13px; }
+
+button { font: inherit; cursor: pointer; border-radius: 6px; border: 1px solid var(--borda);
+         background: #fff; padding: 7px 12px; color: var(--texto); }
+button:hover { background: #eef2f6; }
+button.primario { width: 100%; margin-top: 14px; background: var(--azul); border-color: var(--azul);
+                  color: #fff; font-weight: 600; padding: 9px; }
+button.primario:hover { background: var(--azul-escuro); }
+button.primario:disabled { opacity: .6; cursor: progress; }
+button.secundario { width: 100%; margin-top: 14px; }
+.mensagem { margin-top: 10px; font-size: 13px; min-height: 18px; }
+.mensagem.erro { color: var(--vermelho); font-weight: 600; }
+.mensagem.carregando { color: var(--suave); }
+
+.regras fieldset { border: 1px solid var(--borda); border-radius: 6px; margin: 10px 0 0; padding: 6px 10px 8px; }
+.regras legend { font-size: 12px; font-weight: 600; color: var(--suave); padding: 0 4px; }
+.regras label { display: flex; gap: 6px; align-items: flex-start; font-weight: 400; color: var(--texto); margin: 3px 0; }
+.regras input[type=checkbox] { width: auto; margin: 3px 0 0; }
+.regras button { margin-top: 10px; }
+
+.centro { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+#mapa { flex: 1 1 55%; min-height: 220px; background: #dfe6ec; }
+.resultados { flex: 1 1 45%; min-height: 160px; display: flex; flex-direction: column;
+              background: var(--painel); border-top: 1px solid var(--borda); }
+.abas { display: flex; align-items: center; gap: 2px; padding: 6px 8px 0; border-bottom: 1px solid var(--borda);
+        overflow-x: auto; white-space: nowrap; }
+.abas button { border: 0; border-bottom: 3px solid transparent; border-radius: 0; background: none; padding: 7px 11px; }
+.abas button.ativa { border-bottom-color: var(--azul); font-weight: 600; color: var(--azul); }
+.espaco { flex: 1; }
+.exportar a { margin-left: 10px; font-size: 13px; color: var(--azul); text-decoration: none; font-weight: 600; }
+.exportar a:hover { text-decoration: underline; }
+.badge { background: var(--ambar); color: #fff; border-radius: 10px; padding: 0 6px; font-size: 11px; }
+.paineis { flex: 1; overflow: auto; padding: 10px 14px; }
+.aba { display: none; } .aba.ativa { display: block; }
+.vazio { color: var(--suave); }
+
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { border-bottom: 1px solid var(--borda); padding: 5px 8px; text-align: left; vertical-align: top; }
+th { position: sticky; top: 0; background: #eef2f6; font-weight: 600; z-index: 1; }
+td.num { text-align: right; font-variant-numeric: tabular-nums; }
+tr.clicavel { cursor: pointer; } tr.clicavel:hover td { background: #f0f6fd; }
+.tabela-resumo td:first-child { width: 62%; color: var(--suave); }
+.tabela-resumo td:last-child { font-weight: 600; }
+.tabela-resumo tr.destaque td { background: #fff8e6; }
+
+.alerta { border-left: 4px solid var(--suave); background: #f6f8fa; padding: 8px 12px; margin-bottom: 8px; border-radius: 0 6px 6px 0; }
+.alerta.aviso { border-color: var(--ambar); background: #fff8e6; }
+.alerta.erro { border-color: var(--vermelho); background: #fdecea; }
+.alerta.info { border-color: var(--azul); background: #eef5fc; }
+.alerta strong { display: block; }
+.alerta span { color: var(--suave); font-size: 13px; }
+
+.diag-item { border: 1px solid var(--borda); border-radius: 6px; padding: 8px 12px; margin-bottom: 8px; }
+.diag-item.entra { border-left: 4px solid var(--verde); } .diag-item.nao-entra { border-left: 4px solid var(--vermelho); }
+.diag-item ul { margin: 4px 0 0 18px; padding: 0; }
+.selo { font-weight: 700; } .selo.entra { color: var(--verde); } .selo.nao-entra { color: var(--vermelho); }
+
+.legenda { background: rgba(255,255,255,.92); padding: 6px 10px; border-radius: 6px; font-size: 12px; line-height: 1.7; box-shadow: 0 1px 4px rgba(0,0,0,.25); }
+.legenda i { display: inline-block; width: 11px; height: 11px; margin-right: 6px; border-radius: 50%; vertical-align: -1px; }
+
+@media (max-width: 860px) {
+  .layout { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
+  .painel { border-right: 0; border-bottom: 1px solid var(--borda); max-height: 45vh; }
+}
+
+.progresso { height: 4px; background: var(--borda); border-radius: 2px; margin-top: 8px; overflow: hidden; }
+.progresso > div { height: 100%; width: 0; background: var(--azul); transition: width .2s; }
+.regras button + button { margin-left: 6px; }
+.aviso-dados { margin-top: 14px; font-size: 12px; color: var(--suave); line-height: 1.5; }
