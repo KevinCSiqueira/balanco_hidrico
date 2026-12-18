@@ -1,9 +1,9 @@
 // Geração dos arquivos de saída (CSV e Excel) direto no navegador.
 
 const COLUNAS_SIOUT = ['Número do cadastro', 'Classificação', 'Tipo de Intervenção', 'Tipo da Fonte de Captação', 'Status',
-  'Categoria de Status', 'Vazão média', 'Vazão janeiro', 'Latitude', 'Longitude', 'incluido_por_tolerancia'];
+  'Categoria de Status', 'Vazão média', 'Vazão janeiro', 'Latitude', 'Longitude', 'incluido_por_tolerancia', 'coordenada_corrigida'];
 const COLUNAS_FISICAS = ['Processo', 'Tipo', 'Classificação', 'Status', 'Vazão', 'Unidade de vazão', 'Finalidade', 'Município',
-  'Bacia', 'Recurso hidríco', 'Latitude', 'Longitude', 'incluido_por_tolerancia'];
+  'Bacia', 'Recurso hidríco', 'Latitude', 'Longitude', 'incluido_por_tolerancia', 'coordenada_corrigida'];
 
 function baixar(conteudo, nome, tipo) {
   const url = URL.createObjectURL(new Blob([conteudo], { type: tipo }));
@@ -30,7 +30,7 @@ export function exportarResumoCsv(res) {
 
 export function exportarUsosCsv(res) {
   const colunas = ['origem_balanco', 'id_balanco', 'Classificação', 'Tipo de Intervenção', 'Tipo da Fonte de Captação', 'Tipo', 'Finalidade',
-    'Status', 'vazao_media_balanco', 'vazao_janeiro_balanco', 'incluido_por_tolerancia', 'Latitude', 'Longitude'];
+    'Status', 'vazao_media_balanco', 'vazao_janeiro_balanco', 'incluido_por_tolerancia', 'coordenada_corrigida', 'Latitude', 'Longitude'];
   baixar('\ufeff' + linhasCsv(colunas, [...res.usos_siout, ...res.usos_fisicos]), `lista_usos_considerados_${sufixo(res)}.csv`, 'text/csv;charset=utf-8');
 }
 
@@ -49,6 +49,20 @@ export function exportarExcel(res) {
     folha('Diagnóstico', [...d.siout.map((x) => ({ Origem: 'Consulta SIOUT', Processo: x.cadastro, x })),
       ...d.fisicas.map((x) => ({ Origem: 'Portaria física', Processo: x.processo, x }))]
       .map(({ Origem, Processo, x }) => ({ Origem, Processo, 'Entra no balanço': x.entra ? 'sim' : 'não', 'Situação espacial': x.situacao, Motivos: x.motivos.join('; ') })));
+  }
+  // Rastreabilidade: o que foi usado neste cálculo
+  const pa = res.parametros, en = res.entrada ?? {};
+  const arq = (e) => (e ? `${e.arquivo ?? '—'} (arquivo de ${e.modificado ? new Date(e.modificado).toLocaleDateString('pt-BR') : '—'}; ${e.registros} registros)` : 'não carregado');
+  folha('Parâmetros e fontes', [
+    ['Calculado em', new Date().toLocaleString('pt-BR')], ['Latitude', pa.latitude], ['Longitude', pa.longitude],
+    ['Critério de escolha da minibacia', pa.criterio], ['Raio de candidatas (m)', pa.raio_m], ['Tolerância (m)', pa.tolerancia_m],
+    ['Minibacia forçada', pa.minibacia_forcada ?? 'automática'], ['Consulta do SIOUT', arq(en.siout)], ['Portarias físicas', arq(en.fisicas)],
+    ['Base geográfica gerada em', res.geometria_em], ['Versão das regras de seleção', res.regras_versao ?? '—'],
+  ].map(([Item, Valor]) => ({ Item, Valor })));
+  if (res.regras) {
+    const nomes = { intervencoes: 'Tipo de intervenção', fontes: 'Fonte de captação', categorias_aceitas: 'Categoria de status' };
+    folha('Regras aplicadas', Object.entries(nomes).flatMap(([g, rotulo]) =>
+      Object.entries(res.regras[g]).map(([Valor, aceito]) => ({ Campo: rotulo, Valor, 'Entra no balanço': aceito ? 'sim' : 'não' }))));
   }
   XLSX.writeFile(livro, `balanco_hidrico_${sufixo(res)}.xlsx`);
 }

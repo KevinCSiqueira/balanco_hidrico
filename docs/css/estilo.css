@@ -93,3 +93,16 @@ tr.clicavel { cursor: pointer; } tr.clicavel:hover td { background: #f0f6fd; }
 .progresso > div { height: 100%; width: 0; background: var(--azul); transition: width .2s; }
 .regras button + button { margin-left: 6px; }
 .aviso-dados { margin-top: 14px; font-size: 12px; color: var(--suave); line-height: 1.5; }
+
+.entrada { padding-bottom: 12px; border-bottom: 1px solid var(--borda); margin-bottom: 14px; }
+.entrada input[type=file] { padding: 6px; font-size: 12px; }
+.info-arquivo { font-size: 12px; color: var(--suave); margin-top: 4px; line-height: 1.4; }
+.info-arquivo.ok { color: var(--verde); } .info-arquivo.erro { color: var(--vermelho); font-weight: 600; }
+button.link { border: 0; background: none; padding: 0; color: var(--azul); text-decoration: underline; cursor: pointer; font-size: 12px; }
+.versao { font-weight: 400; color: var(--suave); font-size: 12px; }
+.regras .item-regra { font-size: 12px; margin: 2px 0; display: flex; gap: 6px; }
+.regras .item-regra.nao { color: var(--suave); }
+.regras .item-regra b { width: 12px; flex: none; }
+code { background: #eef2f6; padding: 0 4px; border-radius: 3px; font-size: 12px; }
+
+.rotulo-simples { font-size: 12px; font-weight: 600; color: var(--suave); margin: 12px 0 0; }

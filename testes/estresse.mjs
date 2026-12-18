@@ -1,37 +1,24 @@
-// Pior caso: pontos na foz das maiores bacias (muitas minibacias a montante).
+// Pior caso: pontos na foz das maiores bacias (muitas minibacias a montante), com a base enviada por upload.
+// Uso: node testes/estresse.mjs <pasta com consulta_siout.csv e portarias_fisicas.xlsx>
 import { readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { Repositorio } from '../docs/js/nucleo/dados.js';
-import { calcularBalanco, carregarAreaMontante } from '../docs/js/nucleo/balanco.js';
-import { distanciaAoPoligono, quadriculasDaCaixa } from '../docs/js/nucleo/geometria.js';
+import { calcularBalanco } from '../docs/js/nucleo/balanco.js';
+import { lerConsultaSiout, lerPortariasFisicasCsv, montarBase } from '../docs/js/nucleo/usos.js';
 
+globalThis.XLSX = createRequire(import.meta.url)('../docs/vendor/xlsx/xlsx.full.min.js');
+const pasta = process.argv[2];
 const regras = JSON.parse(await readFile(new URL('../docs/config/regras_balanco.json', import.meta.url)));
-const repo = new Repositorio('docs/dados/', async (u) => JSON.parse(await readFile(u)));
-const indice = await repo.indice();
+const repo = new Repositorio(new URL('../docs/dados/', import.meta.url).pathname, async (u) => JSON.parse(await readFile(u)));
+const base = montarBase(await lerConsultaSiout(new Blob([await readFile(`${pasta}/consulta_siout.csv`)])),
+  await lerPortariasFisicasCsv(new Blob([await readFile(new URL('../docs/dados/portarias_fisicas.csv', import.meta.url).pathname)])));
 
-for (const cod of ['G040', 'G070', 'U050', 'L030', 'L040']) {
-  const info = indice.bacias.find((b) => b.cod === cod);
-  const tab = await repo.bacia(cod);
-  let top = 0;
-  for (let r = 0; r < tab.n; r++) if ((tab.area[r] ?? 0) > (tab.area[top] ?? 0)) top = r;
-  // procura um ponto dentro da feição de maior área, varrendo uma grade na sua caixa
-  const [x0, y0, x1, y1] = [tab.bb[4 * top] / 100, tab.bb[4 * top + 1] / 100, tab.bb[4 * top + 2] / 100, tab.bb[4 * top + 3] / 100];
-  const feicoes = [];
-  for (const [ix, iy] of quadriculasDaCaixa([x0, y0, x1, y1], indice.grade)) {
-    for (const f of await repo.quadricula(ix, iy)) if (f.b === info.idx && f.row === top) feicoes.push(f);
-  }
-  let ponto = null;
-  for (let i = 1; i < 40 && !ponto; i++) for (let j = 1; j < 40 && !ponto; j++) {
-    const lon = x0 + ((x1 - x0) * i) / 40, lat = y0 + ((y1 - y0) * j) / 40;
-    if (feicoes.some((f) => distanciaAoPoligono(lon, lat, f.polys).contem)) ponto = { lon, lat };
-  }
-  if (!ponto) { console.log(cod, 'sem ponto interior encontrado'); continue; }
-  console.log('PONTO', cod, ponto.lat, ponto.lon);
+const pontos = { 'Taquari-Antas': [-29.9405, -51.736], 'Baixo Jacuí': [-29.947, -51.312], Camaquã: [-31.2705, -51.7415], 'Mirim São Gonçalo': [-32.014, -52.43025] };
+for (const [nome, [lat, lon]] of Object.entries(pontos)) {
   const t0 = Date.now();
-  const r = await calcularBalanco({ latitude: ponto.lat, longitude: ponto.lon }, repo, regras);
+  const r = await calcularBalanco({ latitude: lat, longitude: lon }, repo, regras, base);
   const t1 = Date.now();
-  let poligonos = 0, quadriculas = 0;
-  await carregarAreaMontante(repo, r, (polis) => { poligonos += polis.length; quadriculas++; });
-  const t2 = Date.now();
-  console.log(`${info.nome.padEnd(22)} minibacia ${r.resumo['2. Minibacia selecionada']}: área ${r.resumo['3. Área de Drenagem da Minibacia selecionada (km²)']} km², ` +
-    `${r._montante.linhas.size} feições a montante, ${r.resumo['8. Total de Usos Considerados']} usos | cálculo ${t1 - t0} ms, área ${t2 - t1} ms (${quadriculas} quadrículas, ${poligonos} polígonos)`);
+  const t = r._montante.pecasPorTile;
+  console.log(`${nome.padEnd(20)} minibacia ${r.resumo['2. Minibacia selecionada']}: ${r._montante.linhas.size} feições a montante em ${t.size} quadrículas, ` +
+    `${r.resumo['9. Total de Usos Considerados']} usos, janeiro ${r.resumo['13. Vazão total demandada nas bacias a montante em janeiro (m³/s)']} m³/s | ${t1 - t0} ms`);
 }

@@ -3,9 +3,9 @@
 
 /** Converte o texto JSON de uma quadrícula em feições {b, row, polys:[[anel,...],...]} com graus. */
 export function decodificarQuadricula(dados, esc) {
-  return dados.map(([b, row, polys]) => ({
-    b, row,
-    polys: polys.map((aneis) => aneis.map((flat) => {
+  return dados.map(([b, row, polys]) => {
+    let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
+    const decodificados = polys.map((aneis) => aneis.map((flat) => {
       const n = flat.length / 2;
       const xs = new Float64Array(n), ys = new Float64Array(n);
       let x = flat[0], y = flat[1];
@@ -14,9 +14,14 @@ export function decodificarQuadricula(dados, esc) {
         x += flat[2 * i]; y += flat[2 * i + 1];
         xs[i] = x / esc; ys[i] = y / esc;
       }
+      for (let i = 0; i < n; i++) {
+        if (xs[i] < minx) minx = xs[i]; if (xs[i] > maxx) maxx = xs[i];
+        if (ys[i] < miny) miny = ys[i]; if (ys[i] > maxy) maxy = ys[i];
+      }
       return { xs, ys };
-    })),
-  }));
+    }));
+    return { b, row, polys: decodificados, bbox: [minx, miny, maxx, maxy] };   // bbox: filtro rápido
+  });
 }
 
 /** Metros por grau de latitude/longitude (fórmulas WGS84) na latitude dada (graus). */

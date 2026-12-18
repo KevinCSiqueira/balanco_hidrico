@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Balanço hídrico por minibacia – DIOUT</title>
   <link rel="stylesheet" href="vendor/leaflet/leaflet.css">
-  <link rel="stylesheet" href="css/estilo.css">
+  <link rel="stylesheet" href="css/estilo.css?v=20261216">
 </head>
 <body>
   <header class="topo">
@@ -15,6 +15,20 @@
 
   <div class="layout">
     <aside class="painel">
+      <section class="entrada">
+        <h2>Dados de entrada</h2>
+        <label>Consulta do SIOUT (.csv)
+          <input id="arq-siout" type="file" accept=".csv,text/csv,text/plain">
+        </label>
+        <div id="info-siout" class="info-arquivo">Nenhum arquivo carregado.</div>
+        <div class="rotulo-simples">Portarias físicas <small>(automático)</small></div>
+        <div id="info-fisicas" class="info-arquivo">Carregando…</div>
+        <div id="progresso-arquivo" class="progresso" hidden><div></div></div>
+        <p class="dica">Os arquivos são lidos aqui no seu navegador e <b>não são enviados</b> a nenhum servidor.
+          A consulta fica guardada só neste computador para a próxima visita.
+          <button id="btn-esquecer" type="button" class="link">Esquecer dados</button></p>
+      </section>
+
       <form id="form-balanco" autocomplete="off">
         <h2>Ponto de simulação</h2>
         <label>Latitude
@@ -52,10 +66,10 @@
       </form>
 
       <details class="regras">
-        <summary>Regras de seleção dos usos</summary>
+        <summary>Regras de seleção dos usos <span id="versao-regras" class="versao"></span></summary>
+        <p class="dica">Estas regras definem o que entra no balanço e valem para todos os usuários.
+          Alterações são feitas pela DIOUT no arquivo <code>config/regras_balanco.json</code> do repositório.</p>
         <div id="regras-conteudo"></div>
-        <button id="btn-salvar-regras" type="button">Salvar neste navegador</button>
-        <button id="btn-restaurar-regras" type="button">Restaurar padrão</button>
       </details>
     </aside>
 
@@ -93,6 +107,6 @@
 
   <script src="vendor/leaflet/leaflet.js"></script>
   <script src="vendor/xlsx/xlsx.full.min.js"></script>
-  <script type="module" src="js/principal.js"></script>
+  <script type="module" src="js/principal.js?v=20261216"></script>
 </body>
 </html>

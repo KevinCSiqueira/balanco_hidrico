@@ -1,39 +1,36 @@
 #!/usr/bin/env python3
-"""Pré-processa os dados do balanço hídrico para uso no navegador (GitHub Pages).
+"""Pré-processa a BASE GEOGRÁFICA do balanço hídrico para uso no navegador (GitHub Pages).
 
-Entrada  (pasta de dados, a mesma do Colab):
-    consulta_siout.csv, portarias_fisicas.xlsx, geo/mini_bacias_geojson/*.geojson
-Saída    (docs/dados/):
-    indice.json            lista de bacias, grade e metadados
-    dic.json               dicionários de textos (tipos de intervenção, status...)
-    bacia_<COD>.json       tabela de atributos + bounding box de cada minibacia
-    usos_<COD>.json        usos próximos a cada bacia, com as minibacias a <= 50 m
-    sem_coordenadas.json   registros sem coordenadas (para o diagnóstico)
-    geo/<x>_<y>.json       polígonos das minibacias em quadrículas de 0,25°
+Entrada (pasta de dados, a mesma do Colab):
+    geo/mini_bacias_geojson/*.geojson   e   portarias_fisicas.xlsx
+Saída (docs/dados/):
+    indice.json              lista de bacias, grade e metadados
+    bacia_<COD>.json         tabela de atributos + caixa (bounding box) de cada minibacia
+    geo/<x>_<y>.json         polígonos das minibacias em quadrículas de 0,25° (inteiros de 1e-5°, ~1 m)
+    portarias_fisicas.csv    portarias físicas SEM dados pessoais (sem nome, CPF/CNPJ, e-mail, telefone)
 
-Ideia central: a atribuição "uso -> minibacia" (com distância exata em EPSG:5880) é feita AQUI,
-uma vez. No navegador, o balanço vira uma busca em grafo + soma, sem geometrias pesadas.
+A CONSULTA DO SIOUT não é processada aqui: cada usuário envia o arquivo atualizado direto no site.
+Rode a geometria só quando as minibacias (GeoJSON) mudarem; rode --somente-fisicas quando a planilha de
+portarias físicas mudar (leva poucos segundos).
 
 Uso:
     python preparar_dados_web.py --pasta-dados "C:/.../Balanço hídrico"
+    python preparar_dados_web.py --pasta-dados ... --somente-fisicas       (só as portarias físicas)
     python preparar_dados_web.py --pasta-dados ... --bacias Sinos Caí      (só algumas)
     python preparar_dados_web.py --pasta-dados ... --orcamento 240         (para após ~240 s; rode de novo para continuar)
 """
 import argparse
 import json
 import math
-import re
 import shutil
 import sys
 import time
-import unicodedata
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import shapely
-from pyproj import Transformer
 from shapely.geometry import shape
 
 AQUI = Path(__file__).resolve().parent
@@ -42,21 +39,7 @@ PASSO = 0.25            # lado da quadrícula, em graus
 LON0, LAT0 = -58.0, -35.0
 MARGEM = 0.0015         # graus de sobreposição entre quadrículas (~140 m; cobre o raio máximo de 100 m)
 ESC = 100000            # coordenadas guardadas em inteiros de 1e-5 grau (~1,1 m)
-RAIO_PARES_M = 50.0     # máxima tolerância suportada no navegador
 TAM_LOTE = 4000         # feições por lote
-UNIDADES_OK = {"m³/s", "m3/s", "", "-"}
-
-
-# --------------------------------------------------------------------------- texto
-def normalizar(valor):
-    if valor is None or (isinstance(valor, float) and valor != valor):
-        return ""
-    t = re.sub("[’'`´ʼ\x91\x92]", "", str(valor))
-    return re.sub(r"\s+", " ", t).strip().casefold()
-
-
-def para_numero(serie):
-    return pd.to_numeric(serie.astype(str).str.replace(",", ".", regex=False), errors="coerce")
 
 
 def sig(v, n=9):
@@ -64,59 +47,6 @@ def sig(v, n=9):
     if v is None or not math.isfinite(v):
         return None
     return float(f"{v:.{n}g}")
-
-
-# --------------------------------------------------------------------------- usos
-def dicionario(serie):
-    """Codifica uma coluna de textos em (códigos, [[valor, n], ...]) ordenado por frequência."""
-    s = serie.fillna("").astype(str)
-    contagem = s.value_counts()
-    valores = list(contagem.index)
-    mapa = {v: i for i, v in enumerate(valores)}
-    return s.map(mapa).to_numpy(), [[v, int(n)] for v, n in contagem.items()]
-
-
-def ler_usos(pasta):
-    """Lê as duas planilhas e devolve (tabela_siout, tabela_fisicas, dic, sem_coordenadas)."""
-    arq_csv = pasta / "consulta_siout.csv"
-    try:
-        s = pd.read_csv(arq_csv, encoding="cp1252", sep=";", dtype=str)
-    except UnicodeDecodeError:
-        s = pd.read_csv(arq_csv, encoding="latin1", sep=";", dtype=str)
-    s.columns = s.columns.astype(str).str.strip()
-    f = pd.read_excel(pasta / "portarias_fisicas.xlsx", sheet_name=0, dtype=str)
-    f.columns = f.columns.astype(str).str.strip()
-
-    s["lat"], s["lon"] = para_numero(s["Latitude"]), para_numero(s["Longitude"])
-    f["lat"], f["lon"] = para_numero(f["Latitude"]), para_numero(f["Longitude"])
-    s["vm"], s["vj"] = para_numero(s["Vazão média"]), para_numero(s["Vazão janeiro"])
-    f["vm"] = para_numero(f["Vazão"])
-    s["un_txt"] = s["Unidade de medida da vazão"].fillna("")
-    f["un_txt"] = f["Unidade de vazão"].fillna("")
-
-    sem = []
-    for origem, df, col_id in ((0, s, "Número do cadastro"), (1, f, "Processo")):
-        faltam = df[df["lat"].isna() | df["lon"].isna()]
-        sem += [[origem, str(i), str(st)] for i, st in zip(faltam[col_id], faltam["Status"])]
-        df.drop(faltam.index, inplace=True)
-    s.reset_index(drop=True, inplace=True)
-    f.reset_index(drop=True, inplace=True)
-
-    dic = {"siout": {}, "fisicas": {}}
-    for campo, col in (("iv", "Tipo de Intervenção"), ("fo", "Tipo da Fonte de Captação"),
-                       ("st", "Status"), ("cl", "Classificação"), ("un", "un_txt")):
-        s[campo], dic["siout"][campo] = dicionario(s[col])
-    for campo, col in (("st", "Status"), ("ti", "Tipo"), ("cl", "Classificação"), ("fi", "Finalidade"),
-                       ("mu", "Município"), ("ba", "Bacia"), ("re", "Recurso hidríco"), ("un", "un_txt")):
-        if col in f.columns:
-            f[campo], dic["fisicas"][campo] = dicionario(f[col])
-        else:
-            f[campo], dic["fisicas"][campo] = np.zeros(len(f), int), [["", 0]]
-    # código de unidade: 0 = m³/s (ou vazio); senão índice+1 no dicionário (para avisar)
-    for df, chave in ((s, "siout"), (f, "fisicas")):
-        ok = {i for i, (v, _) in enumerate(dic[chave]["un"]) if normalizar(v) in UNIDADES_OK}
-        df["un"] = [0 if c in ok else c + 1 for c in df["un"]]
-    return s, f, dic, sem
 
 
 # --------------------------------------------------------------------------- geometria
@@ -169,7 +99,6 @@ class Preparador:
         self.cods = {n: a.split("_")[0] for n, a in bacias.items()}
         self.orcamento = orcamento
         self.t0 = time.time()
-        self.proj = Transformer.from_crs(4326, 5880, always_xy=True)
         for d in (saida, saida / "geo", tmp / "partes", tmp / "lotes"):
             d.mkdir(parents=True, exist_ok=True)
         self.estado_arq = tmp / "estado.json"
@@ -180,24 +109,6 @@ class Preparador:
 
     def salvar_estado(self):
         self.estado_arq.write_text(json.dumps(self.estado))
-
-    def metrico(self, geoms):
-        def f(c):
-            x, y = self.proj.transform(c[:, 0], c[:, 1])
-            return np.column_stack([x, y])
-        return shapely.transform(geoms, f)
-
-    # -- leitura dos usos
-    def carregar_usos(self):
-        print("Lendo planilhas de usos...", flush=True)
-        self.s, self.f, self.dic, self.sem = ler_usos(self.pasta)
-        lon = np.concatenate([self.s["lon"].to_numpy(), self.f["lon"].to_numpy()])
-        lat = np.concatenate([self.s["lat"].to_numpy(), self.f["lat"].to_numpy()])
-        self.n_s = len(self.s)
-        self.arvore = shapely.STRtree(shapely.points(lon, lat))
-        self.pts_m = self.metrico(shapely.points(lon, lat))
-        print(f"  consulta SIOUT: {self.n_s} com coordenadas; portarias físicas: {len(self.f)}; "
-              f"sem coordenadas: {len(self.sem)}", flush=True)
 
     # -- uma bacia, em lotes retomáveis
     def processar_bacia(self, nome):
@@ -259,18 +170,6 @@ class Preparador:
                  "perc": [sig(v, 6) for v in col("perc_out")], "qpad": [str(v) for v in col("Qpadrao", "")],
                  "bb": bb.ravel().tolist()}
 
-        # --- pares (uso, minibacia) a até 50 m, com a distância em EPSG:5880
-        e = 0.0007
-        caixas = shapely.box(b[:, 0] - e, b[:, 1] - e, b[:, 2] + e, b[:, 3] + e)
-        ip, iu = self.arvore.query(caixas)
-        pares = np.zeros((0, 3), dtype=np.int64)
-        if len(ip):
-            unicos = np.unique(ip)
-            gm = {int(i): m for i, m in zip(unicos, self.metrico(g[unicos]))}
-            dist = np.array([shapely.distance(gm[int(p)], self.pts_m[int(u)]) for p, u in zip(ip, iu)])
-            ok = dist <= RAIO_PARES_M
-            pares = np.column_stack([iu[ok], np.array(mini)[ip[ok]],
-                                     np.ceil(dist[ok] * 10 - 1e-9).astype(np.int64)])  # decímetros, arredondando para cima
         # --- quadrículas
         buckets = {}
         for i in range(n):
@@ -290,8 +189,8 @@ class Preparador:
         for (ix, iy), lista in buckets.items():
             with open(self.tmp / "partes" / f"{ix}_{iy}.txt", "a", encoding="utf-8") as fh:
                 fh.write("\n".join(lista) + "\n")
-        pd.to_pickle({"attrs": attrs, "pares": pares}, self.tmp / "lotes" / f"{cod}_{est['lote']}.pkl")
-        print(f"  {cod} lote {est['lote']}: {n} feições, {len(pares)} pares, {len(buckets)} quadrículas  "
+        pd.to_pickle({"attrs": attrs}, self.tmp / "lotes" / f"{cod}_{est['lote']}.pkl")
+        print(f"  {cod} lote {est['lote']}: {n} feições, {len(buckets)} quadrículas  "
               f"[{time.time() - self.t0:.0f}s]", flush=True)
 
     # -- consolidação por bacia
@@ -299,49 +198,17 @@ class Preparador:
         cod = self.cods[nome]
         lotes = sorted((self.tmp / "lotes").glob(f"{cod}_*.pkl"), key=lambda p: int(p.stem.split("_")[1]))
         attrs = {k: [] for k in ("mini", "jus", "area", "qref", "perc", "qpad", "bb")}
-        pares = []
         for p in lotes:
             d = pd.read_pickle(p)
             for k in attrs:
                 attrs[k] += d["attrs"][k]
-            pares.append(d["pares"])
-        pares = np.vstack(pares) if pares else np.zeros((0, 3), dtype=np.int64)
         dicq = sorted(set(attrs["qpad"]))
         attrs["qpad"] = [dicq.index(v) for v in attrs["qpad"]]
         attrs.update(n=len(attrs["mini"]), qpad_dic=dicq)
         (self.saida / f"bacia_{cod}.json").write_text(json.dumps(attrs, separators=(",", ":")), encoding="utf-8")
-        np.save(self.tmp / f"pares_{cod}.npy", pares)
         bb = np.array(attrs["bb"]).reshape(-1, 4)
         return {"cod": cod, "nome": nome, "linhas": attrs["n"],
                 "bbox": [bb[:, 0].min() / 100, bb[:, 1].min() / 100, bb[:, 2].max() / 100, bb[:, 3].max() / 100]}
-
-    def gerar_usos(self, cod):
-        pares = np.load(self.tmp / f"pares_{cod}.npy")
-        if len(pares):  # menor distância por (uso, minibacia)
-            df = pd.DataFrame(pares, columns=["u", "m", "d"]).groupby(["u", "m"], as_index=False)["d"].min()
-        else:
-            df = pd.DataFrame(columns=["u", "m", "d"])
-        por_uso = {}
-        for u, m, d in zip(df["u"], df["m"], df["d"]):
-            por_uso.setdefault(int(u), []).extend([int(m), int(d)])
-
-        def tabela(tab, deslocamento, campos, nomes):
-            ids = [u - deslocamento for u in por_uso if deslocamento <= u < deslocamento + len(tab)]
-            ids.sort()
-            sub = tab.iloc[ids]
-            saida = {nome: sub[col].tolist() if col not in ("vm", "vj", "lat", "lon") else
-                     [sig(v, 9) if col in ("vm", "vj") else round(v, 6) for v in sub[col]]
-                     for nome, col in zip(nomes, campos)}
-            saida["pr"] = [por_uso[i + deslocamento] for i in ids]
-            return saida
-
-        s = tabela(self.s, 0, ["Número do cadastro", "lat", "lon", "vm", "vj", "un", "cl", "iv", "fo", "st"],
-                   ["id", "la", "lo", "vm", "vj", "un", "cl", "iv", "fo", "st"])
-        f = tabela(self.f, self.n_s, ["Processo", "lat", "lon", "vm", "un", "st", "ti", "cl", "fi", "mu", "ba", "re"],
-                   ["id", "la", "lo", "vm", "un", "st", "ti", "cl", "fi", "mu", "ba", "re"])
-        (self.saida / f"usos_{cod}.json").write_text(
-            json.dumps({"siout": s, "fisicas": f}, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
-        return len(s["id"]), len(f["id"])
 
     def montar_quadriculas(self):
         total, ids = 0, []
@@ -353,6 +220,25 @@ class Preparador:
         return ids, total
 
 
+COLUNAS_FISICAS = ["Processo", "Tipo", "Classificação", "Status", "Vazão", "Unidade de vazão", "Finalidade",
+                   "Município", "Bacia", "Recurso hidríco", "Latitude", "Longitude"]
+
+
+def gerar_fisicas(pasta, saida):
+    """Copia as portarias físicas para docs/dados SEM dados pessoais. Devolve (registros, data do arquivo)."""
+    arq = pasta / "portarias_fisicas.xlsx"
+    if not arq.exists():
+        raise SystemExit(f"Arquivo não encontrado: {arq}")
+    df = pd.read_excel(arq, sheet_name=0, dtype=str)
+    df.columns = df.columns.astype(str).str.strip()
+    faltam = [c for c in ("Processo", "Status", "Vazão", "Latitude", "Longitude") if c not in df.columns]
+    if faltam:
+        raise SystemExit(f"A planilha de portarias físicas não tem as colunas: {', '.join(faltam)}")
+    usar = [c for c in COLUNAS_FISICAS if c in df.columns]          # só estas colunas: nada de nome/CPF/CNPJ
+    df[usar].to_csv(saida / "portarias_fisicas.csv", sep=";", index=False, encoding="utf-8-sig")
+    return len(df), datetime.fromtimestamp(arq.stat().st_mtime).strftime("%Y-%m-%d")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--pasta-dados", required=True, type=Path)
@@ -361,14 +247,25 @@ def main():
     ap.add_argument("--bacias", nargs="*", help="nomes das bacias (padrão: todas)")
     ap.add_argument("--orcamento", type=float, default=0, help="para após N segundos (retomável)")
     ap.add_argument("--limpar", action="store_true", help="apaga o estado e recomeça")
+    ap.add_argument("--somente-fisicas", action="store_true", help="atualiza apenas portarias_fisicas.csv")
     a = ap.parse_args()
+
+    if a.somente_fisicas:
+        arq_indice = a.saida / "indice.json"
+        if not arq_indice.exists():
+            raise SystemExit("Rode primeiro o pré-processamento completo (falta docs/dados/indice.json).")
+        n, data = gerar_fisicas(a.pasta_dados, a.saida)
+        indice = json.loads(arq_indice.read_text(encoding="utf-8"))
+        indice.update(fisicas_em=data, fisicas_registros=n)
+        arq_indice.write_text(json.dumps(indice, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
+        print(f"Portarias físicas atualizadas: {n} registros (arquivo de {data}).")
+        return 0
 
     if a.limpar and a.tmp.exists():
         shutil.rmtree(a.tmp)
     todas = json.loads((AQUI / "bacias.json").read_text(encoding="utf-8"))
     bacias = {n: todas[n] for n in (a.bacias or todas)}
     p = Preparador(a.pasta_dados, a.saida, a.tmp, todas, a.orcamento)
-    p.carregar_usos()
 
     for nome in bacias:
         if p.estado.get(p.cods[nome], {}).get("completo"):
@@ -384,30 +281,21 @@ def main():
         if not p.estado.get(p.cods[nome], {}).get("completo"):
             continue
         info = p.consolidar_bacia(nome)
-        info["usos"] = p.gerar_usos(info["cod"])
         resumo_bacias.append(info)
-        print(f"  {nome}: {info['linhas']} minibacias, usos {info['usos']}", flush=True)
+        print(f"  {nome}: {info['linhas']} minibacias", flush=True)
     ids, total = p.montar_quadriculas()
 
-    qual = []
-    for origem, df, col_id in ((0, p.s, "Número do cadastro"), (1, p.f, "Processo")):
-        ruim = df[df["un"] > 0]
-        qual += [[origem, str(i), sig(v), str(u)] for i, v, u in zip(ruim[col_id], ruim["vm"], ruim["un_txt"])]
-    (a.saida / "qualidade.json").write_text(json.dumps({"unidades": qual}, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
-    (a.saida / "dic.json").write_text(json.dumps(p.dic, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
-    (a.saida / "sem_coordenadas.json").write_text(json.dumps(p.sem, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
     ordem = {n: i for i, n in enumerate(todas)}
     resumo_bacias.sort(key=lambda b: ordem[b["nome"]])
     for b in resumo_bacias:
         b["idx"] = ordem[b["nome"]]
     indice = {
         "gerado_em": datetime.now().strftime("%Y-%m-%d %H:%M"),
-        "consulta_siout_em": datetime.fromtimestamp((a.pasta_dados / "consulta_siout.csv").stat().st_mtime).strftime("%Y-%m-%d"),
         "grade": {"passo": PASSO, "lon0": LON0, "lat0": LAT0, "margem": MARGEM, "esc": ESC},
-        "raio_pares_m": RAIO_PARES_M,
         "bacias": resumo_bacias, "quadriculas": ids,
-        "n_siout": p.n_s, "n_fisicas": len(p.f),
     }
+    if (a.pasta_dados / "portarias_fisicas.xlsx").exists():
+        indice["fisicas_registros"], indice["fisicas_em"] = gerar_fisicas(a.pasta_dados, a.saida)
     (a.saida / "indice.json").write_text(json.dumps(indice, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
     print(f"Pronto: {len(resumo_bacias)} bacias, {len(ids)} quadrículas, {total} polígonos.")
     return 0

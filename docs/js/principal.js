@@ -2,16 +2,20 @@
 import { el, formatar } from './utilitarios.js';
 import { montarTabela } from './tabelas.js';
 import { iniciarMapa, desenharBase, adicionarArea, definirPontoProvisorio, focar } from './mapa.js';
-import { carregarRegras, salvarRegras, restaurarPadrao, regrasAtuais } from './regras.js';
+import { carregarRegras, regrasAtuais } from './regras.js';
+import { guardar, ler, apagar } from './armazenamento.js';
 import { exportarExcel, exportarResumoCsv, exportarUsosCsv } from './exportacao.js';
 import { Repositorio } from './nucleo/dados.js';
 import { Regras } from './nucleo/regras.js';
 import { calcularBalanco, carregarAreaMontante } from './nucleo/balanco.js';
+import { lerConsultaSiout, lerPortariasFisicasCsv, montarBase, NOMES_CORRECAO } from './nucleo/usos.js';
 
 const $ = (id) => document.getElementById(id);
 const form = $('form-balanco');
 const repo = new Repositorio('dados/');
 let resultadoAtual = null;
+const partes = { siout: null, fisicas: null };   // leituras dos arquivos enviados (cada uma pode ser trocada separadamente)
+let base = null;                                   // junção das duas, usada no cálculo
 
 // ---------------------------------------------------------------- mensagens
 function mensagem(texto, tipo = '') {
@@ -31,15 +35,98 @@ $('abas').addEventListener('click', (e) => {
   if (botao) abrirAba(botao.dataset.aba);
 });
 
-// ---------------------------------------------------------------- status dos dados
+// ---------------------------------------------------------------- status da geometria
 async function mostrarStatus() {
   try {
     const i = await repo.indice();
-    $('status-dados').textContent =
-      `Consulta SIOUT de ${i.consulta_siout_em.split('-').reverse().join('/')} · ${i.bacias.length} bacias · dados gerados em ${i.gerado_em}`;
+    $('status-dados').textContent = `${i.bacias.length} bacias · base geográfica gerada em ${i.gerado_em}`;
   } catch (e) {
-    $('status-dados').textContent = 'Dados não encontrados (rode a ferramenta de pré-processamento)';
+    $('status-dados').textContent = 'Base geográfica não encontrada (docs/dados)';
   }
+}
+
+// ---------------------------------------------------------------- arquivos enviados
+const fmtN = (n) => new Intl.NumberFormat('pt-BR').format(n);
+const fmtData = (ms) => (ms ? new Date(ms).toLocaleDateString('pt-BR') : '—');
+
+function mostrarInfoArquivo(chave) {
+  const caixa = $(chave === 'siout' ? 'info-siout' : 'info-fisicas');
+  const p = partes[chave];
+  if (!p) {
+    caixa.textContent = chave === 'siout' ? 'Nenhum arquivo carregado.' : 'Base de portarias físicas indisponível.';
+    caixa.className = chave === 'siout' ? 'info-arquivo' : 'info-arquivo erro';
+    return;
+  }
+  const m = p.meta;
+  if (chave === 'fisicas') {
+    caixa.textContent = `✔ Base publicada (atualizada em ${fmtData(m.modificado)}) · ${fmtN(m.registros)} registros · ${fmtN(m.comCoordenadas)} com coordenadas`;
+    caixa.className = 'info-arquivo ok';
+    return;
+  }
+  const extras = [`${fmtN(m.comCoordenadas)} com coordenadas`];
+  if (m.corrigidas) extras.push(`${fmtN(m.corrigidas)} corrigidas automaticamente`);
+  if (m.semCoordenadas) extras.push(`${fmtN(m.semCoordenadas)} sem coordenadas utilizáveis`);
+  caixa.textContent = `✔ ${m.arquivo} (arquivo de ${fmtData(m.modificado)}) · ${fmtN(m.registros)} registros · ${extras.join(' · ')}`;
+  caixa.className = 'info-arquivo ok';
+}
+
+function reconstruirBase() {
+  base = partes.siout ? montarBase(partes.siout, partes.fisicas) : null;
+  $('btn-calcular').disabled = !base;
+}
+
+async function carregarArquivo(chave, arquivo) {
+  const caixa = $('info-siout');
+  const barra = $('progresso-arquivo');
+  caixa.textContent = `Lendo ${arquivo.name}…`; caixa.className = 'info-arquivo';
+  barra.hidden = false;
+  const progresso = (f) => { barra.firstElementChild.style.width = `${Math.round(f * 100)}%`; };
+  try {
+    const leitura = await lerConsultaSiout(arquivo, progresso);
+    leitura.meta = { ...leitura.meta, arquivo: arquivo.name, modificado: arquivo.lastModified };
+    partes[chave] = leitura;
+    mostrarInfoArquivo(chave);
+    reconstruirBase();
+    guardar('partes', { siout: partes.siout }).catch(() => {});   // opcional (só a consulta; as portarias vêm da base publicada)
+  } catch (e) {
+    caixa.textContent = e.message; caixa.className = 'info-arquivo erro';
+  } finally {
+    barra.hidden = true; progresso(0);
+  }
+}
+
+$('arq-siout').addEventListener('change', (e) => { if (e.target.files[0]) carregarArquivo('siout', e.target.files[0]); });
+$('btn-esquecer').addEventListener('click', async () => {
+  partes.siout = null;
+  await apagar('partes').catch(() => {});
+  mostrarInfoArquivo('siout');
+  $('arq-siout').value = '';
+  reconstruirBase();
+  mensagem('Dados removidos deste navegador.');
+});
+async function restaurarArquivos() {
+  try {
+    const salvo = await ler('partes');
+    if (salvo?.siout) partes.siout = salvo.siout;
+  } catch { /* sem armazenamento local: tudo bem */ }
+  mostrarInfoArquivo('siout');
+  reconstruirBase();
+}
+
+/** As portarias físicas vêm junto com o site (docs/dados/portarias_fisicas.csv), sem upload. */
+async function carregarFisicasPublicadas() {
+  try {
+    const indice = await repo.indice();
+    const r = await fetch('dados/portarias_fisicas.csv', { cache: 'no-cache' });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const leitura = await lerPortariasFisicasCsv(await r.blob());
+    leitura.meta = { ...leitura.meta, arquivo: 'portarias físicas (base publicada)', modificado: indice.fisicas_em ? Date.parse(indice.fisicas_em) : null };
+    partes.fisicas = leitura;
+  } catch (e) {
+    partes.fisicas = null;
+  }
+  mostrarInfoArquivo('fisicas');
+  reconstruirBase();
 }
 
 // ---------------------------------------------------------------- cálculo
@@ -57,7 +144,8 @@ form.addEventListener('submit', async (e) => {
   botao.disabled = true;
   mensagem('Calculando…', 'carregando');
   try {
-    const dados = await calcularBalanco(lerFormulario(), repo, regrasAtuais(), (txt) => mensagem(txt, 'carregando'));
+    const dados = await calcularBalanco(lerFormulario(), repo, regrasAtuais(), base, (txt) => mensagem(txt, 'carregando'));
+    dados.regras = regrasAtuais();
     resultadoAtual = dados;
     desenharBase(dados.mapa);
     mostrarResultado(dados);
@@ -79,7 +167,7 @@ form.addEventListener('submit', async (e) => {
 // ---------------------------------------------------------------- resultados
 function mostrarResultado(d) {
   // Resumo
-  const destaques = ['7.', '13.', '14.'];
+  const destaques = ['7.', '8.', '14.', '15.'];
   $('aba-resumo').replaceChildren(el('table', { classe: 'tabela-resumo' }, el('tbody', {},
     Object.entries(d.resumo).map(([rotulo, valor]) =>
       el('tr', { classe: destaques.some((p) => rotulo.startsWith(p)) ? 'destaque' : '' },
@@ -138,12 +226,13 @@ function usarMinibacia(mini) {
 function mostrarDiagnostico(diag) {
   const raiz = $('aba-diagnostico');
   if (!diag) { raiz.replaceChildren(el('p', { classe: 'vazio' }, 'Informe um número de processo no formulário para ver o diagnóstico.')); return; }
-  if (!diag.localizado) { raiz.replaceChildren(el('p', { classe: 'vazio' }, `Processo ${diag.processo} não localizado entre os usos desta bacia.`)); return; }
+  if (!diag.localizado) { raiz.replaceChildren(el('p', { classe: 'vazio' }, `Processo ${diag.processo} não localizado nas planilhas carregadas.`)); return; }
   const item = (origem, titulo, x) => {
     const motivos = x.motivos.filter((m) => m !== x.situacao);
     return el('div', { classe: `diag-item ${x.entra ? 'entra' : 'nao-entra'}` },
       el('div', {}, el('span', { classe: `selo ${x.entra ? 'entra' : 'nao-entra'}` }, x.entra ? 'ENTRA no balanço' : 'NÃO entra no balanço'), ` — ${origem}: ${titulo}`),
       x.situacao ? el('div', { classe: 'dica' }, `Posição: ${x.situacao}`) : null,
+      x.observacao ? el('div', { classe: 'dica' }, `Obs.: coordenadas corrigidas automaticamente (${x.observacao}).`) : null,
       motivos.length ? el('ul', {}, motivos.map((m) => el('li', {}, m))) : null);
   };
   raiz.replaceChildren(
@@ -153,36 +242,46 @@ function mostrarDiagnostico(diag) {
 }
 
 // ---------------------------------------------------------------- qualidade dos dados
-async function mostrarQualidade() {
+function mostrarQualidade() {
   const raiz = $('aba-qualidade');
-  raiz.replaceChildren(el('p', { classe: 'vazio' }, 'Analisando…'));
-  try {
-    const [dic, indice, qual, sem] = await Promise.all([repo.dic(), repo.indice(), fetch('dados/qualidade.json').then((r) => r.json()), repo.semCoordenadas()]);
-    const naoMap = new Regras(regrasAtuais()).naoMapeados(dic.siout);
-    const blocos = [el('p', {}, `Consulta SIOUT: ${formatar(indice.n_siout)} registros com coordenadas e ${formatar(sem.filter((s) => s[0] === 0).length)} sem coordenadas. ` +
-      `Portarias físicas: ${formatar(indice.n_fisicas)} com coordenadas.`)];
-    blocos.push(el('h3', {}, 'Valores sem regra definida (tratados como excluídos)'));
-    const linhas = Object.entries(naoMap).flatMap(([campo, valores]) => valores.map(([valor, n]) => ({ campo, valor, n })));
-    blocos.push(linhas.length
-      ? montarTabela([{ chave: 'campo', titulo: 'Campo' }, { chave: 'valor', titulo: 'Valor' }, { chave: 'n', titulo: 'Registros', numerico: true }], linhas)
-      : el('p', { classe: 'vazio' }, 'Todos os valores têm regra.'));
-    blocos.push(el('h3', {}, 'Registros com unidade de vazão diferente de m³/s'));
-    const un = qual.unidades.map(([origem, id, vazao, unidade]) => ({ origem: origem ? 'Portaria física' : 'Consulta SIOUT', id, vazao, unidade }));
-    blocos.push(un.length
-      ? montarTabela([{ chave: 'origem', titulo: 'Origem' }, { chave: 'id', titulo: 'Registro' }, { chave: 'vazao', titulo: 'Vazão', numerico: true }, { chave: 'unidade', titulo: 'Unidade' }], un)
-      : el('p', { classe: 'vazio' }, 'Nenhum.'));
-    raiz.replaceChildren(...blocos);
-  } catch (e) {
-    raiz.replaceChildren(el('p', { classe: 'alerta erro' }, e.message));
+  if (!base) { raiz.replaceChildren(el('p', { classe: 'vazio' }, 'Carregue a consulta do SIOUT para ver a qualidade dos dados.')); return; }
+  const m = base.meta.siout, f = base.meta.fisicas;
+  const blocos = [el('p', {}, `Consulta do SIOUT: ${fmtN(m.registros)} registros, ${fmtN(m.comCoordenadas)} com coordenadas utilizáveis, ` +
+    `${fmtN(m.semCoordenadas)} sem. ` + (f ? `Portarias físicas: ${fmtN(f.registros)} registros, ${fmtN(f.comCoordenadas)} com coordenadas.` : 'Portarias físicas não carregadas.'))];
+
+  blocos.push(el('h3', {}, 'Coordenadas corrigidas automaticamente na leitura'));
+  blocos.push(base.correcoes.length
+    ? montarTabela([{ chave: 'origem', titulo: 'Origem' }, { chave: 'id', titulo: 'Registro' }, { chave: 'correcao', titulo: 'Correção aplicada' }],
+      base.correcoes.map(([o, id, cr]) => ({ origem: o ? 'Portaria física' : 'Consulta SIOUT', id, correcao: NOMES_CORRECAO[cr] })))
+    : el('p', { classe: 'vazio' }, 'Nenhuma.'));
+
+  const sem = base.sem.filter((x) => x[3] === 'coordenadas inválidas' || x[0] === 1);
+  blocos.push(el('h3', {}, 'Coordenadas informadas, mas inválidas e sem correção possível'));
+  blocos.push(sem.length
+    ? montarTabela([{ chave: 'origem', titulo: 'Origem' }, { chave: 'id', titulo: 'Registro' }, { chave: 'status', titulo: 'Status' }],
+      sem.slice(0, 300).map(([o, id, st]) => ({ origem: o ? 'Portaria física' : 'Consulta SIOUT', id, status: st })))
+    : el('p', { classe: 'vazio' }, 'Nenhuma.'));
+
+  blocos.push(el('h3', {}, 'Valores sem regra definida (tratados como excluídos)'));
+  const naoMap = new Regras(regrasAtuais()).naoMapeados(base.dic.siout);
+  const linhas = Object.entries(naoMap).flatMap(([campo, valores]) => valores.map(([valor, n]) => ({ campo, valor, n })));
+  blocos.push(linhas.length
+    ? montarTabela([{ chave: 'campo', titulo: 'Campo' }, { chave: 'valor', titulo: 'Valor' }, { chave: 'n', titulo: 'Registros', numerico: true }], linhas)
+    : el('p', { classe: 'vazio' }, 'Todos os valores têm regra.'));
+
+  blocos.push(el('h3', {}, 'Registros com unidade de vazão diferente de m³/s'));
+  const un = [];
+  for (const [rotulo, tab, dic] of [['Consulta SIOUT', base.siout, base.dic.siout], ['Portaria física', base.fisicas, base.dic.fisicas]]) {
+    if (!tab) continue;
+    tab.un.forEach((u, i) => { if (u) un.push({ origem: rotulo, id: tab.id[i], vazao: tab.vm[i], unidade: dic.un[u - 1][0] }); });
   }
+  blocos.push(un.length
+    ? montarTabela([{ chave: 'origem', titulo: 'Origem' }, { chave: 'id', titulo: 'Registro' }, { chave: 'vazao', titulo: 'Vazão', numerico: true }, { chave: 'unidade', titulo: 'Unidade' }], un)
+    : el('p', { classe: 'vazio' }, 'Nenhum.'));
+  raiz.replaceChildren(...blocos);
 }
 
 // ---------------------------------------------------------------- demais botões
-$('btn-salvar-regras').addEventListener('click', () => {
-  try { salvarRegras(); mensagem('Regras salvas neste navegador. Calcule novamente para aplicá-las.'); }
-  catch (e) { mensagem('Não foi possível salvar (armazenamento do navegador bloqueado).', 'erro'); }
-});
-$('btn-restaurar-regras').addEventListener('click', () => { restaurarPadrao(); mensagem('Regras padrão restauradas.'); });
 $('exp-xlsx').addEventListener('click', (e) => { e.preventDefault(); if (resultadoAtual) exportarExcel(resultadoAtual); });
 $('exp-resumo').addEventListener('click', (e) => { e.preventDefault(); if (resultadoAtual) exportarResumoCsv(resultadoAtual); });
 $('exp-usos').addEventListener('click', (e) => { e.preventDefault(); if (resultadoAtual) exportarUsosCsv(resultadoAtual); });
@@ -201,3 +300,5 @@ iniciarMapa((lat, lon) => {
 });
 mostrarStatus();
 carregarRegras().catch((e) => mensagem(e.message, 'erro'));
+restaurarArquivos();
+carregarFisicasPublicadas();

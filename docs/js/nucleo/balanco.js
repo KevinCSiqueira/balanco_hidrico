@@ -1,9 +1,11 @@
 // Balanço hídrico por minibacia — mesma lógica do notebook do Colab, agora no navegador.
 import { distanciaAoPoligono, quadriculaDoPonto, quadriculasDaCaixa } from './geometria.js';
-import { ErroDeNegocio } from './dados.js';
+import { ErroDeNegocio, emParalelo } from './dados.js';
 import { Regras, normalizar } from './regras.js';
+import { indexarBase, NOMES_CORRECAO } from './usos.js';
 
-export const RAIO_MAX_M = 100;
+export const RAIO_MAX_M = 100;      // limites ligados à sobreposição de 0,0015° entre as quadrículas
+export const TOLERANCIA_MAX_M = 100;
 
 const alerta = (nivel, titulo, detalhe = '') => ({ nivel, titulo, detalhe });
 const soDigitos = (v) => String(v ?? '').replace(/\D/g, '');
@@ -28,9 +30,8 @@ export function validarParametros(p, indice) {
   const raio = numeroOuNulo(p.raio_candidatas_m) ?? 50;
   const tolerancia = numeroOuNulo(p.tolerancia_m) ?? 10;
   if (raio < 0 || raio > RAIO_MAX_M) throw new ErroDeNegocio(`O raio de candidatas deve estar entre 0 e ${RAIO_MAX_M} m.`);
-  const tolMax = indice.raio_pares_m;
-  if (tolerancia < 0 || tolerancia > tolMax) {
-    throw new ErroDeNegocio(`A tolerância deve estar entre 0 e ${tolMax} m (limite dos dados pré-processados).`);
+  if (tolerancia < 0 || tolerancia > TOLERANCIA_MAX_M) {
+    throw new ErroDeNegocio(`A tolerância deve estar entre 0 e ${TOLERANCIA_MAX_M} m.`);
   }
   const manual = numeroOuNulo(p.minibacia_manual);
   return { lat, lon, criterio, raio, tolerancia, manual: manual === null ? null : Math.round(manual), processo: String(p.processo || '').trim() };
@@ -63,13 +64,38 @@ function escolherMinibacia(cand, tab, criterio, manual) {
   return tab.mini[base[0].row];
 }
 
-export async function calcularBalanco(params, repo, regrasJson, aoProgredir = () => {}) {
+/** Menor distância (m) do ponto às peças (feições) de uma quadrícula; Infinity se nenhuma estiver a até `limite` m. */
+function distanciaAsPecas(lon, lat, pecas, limite) {
+  const m = limite / 80000 + 1e-9;      // graus; conservador nos dois eixos
+  let melhor = Infinity;
+  for (const pc of pecas) {
+    const b = pc.bbox;
+    if (lon < b[0] - m || lon > b[2] + m || lat < b[1] - m || lat > b[3] + m) continue;
+    const d = distanciaAoPoligono(lon, lat, pc.polys).dist;
+    if (d < melhor) { melhor = d; if (d === 0) break; }
+  }
+  return melhor;
+}
+
+/** Registros (índices) a até `tol` metros da área a montante, na quadrícula dada -> saida.set(indice, distância). */
+function testarPontos(indices, tab, pecas, tol, saida) {
+  for (const i of indices) {
+    const d = distanciaAsPecas(tab.lo[i], tab.la[i], pecas, tol);
+    if (d <= tol) saida.set(i, d);
+  }
+}
+
+export async function calcularBalanco(params, repo, regrasJson, base, aoProgredir = () => {}) {
   const indice = await repo.indice();
-  const dic = await repo.dic();
+  if (!base?.siout) throw new ErroDeNegocio('Carregue a consulta do SIOUT (arquivo .csv) antes de calcular o balanço.');
+  const dic = base.dic;
   const p = validarParametros(params, indice);
   const regras = new Regras(regrasJson);
   const alertas = [];
-  const tolDm = Math.floor(p.tolerancia * 10 + 1e-9);
+  if (!base.fisicas) {
+    alertas.push(alerta('aviso', 'Portarias físicas não carregadas',
+      'Somente a consulta do SIOUT foi usada. Os usos autorizados por portaria física não estão na soma.'));
+  }
 
   // 1) Bacia e minibacia -------------------------------------------------------
   aoProgredir('Localizando a minibacia…');
@@ -131,23 +157,36 @@ export async function calcularBalanco(params, repo, regrasJson, aoProgredir = ()
     }
   }
 
-  // 3) Usos dentro da área ------------------------------------------------------
+  // 3) Polígonos da área e usos dentro dela -----------------------------------------
+  const grade = indice.grade;
+  const quadriculas = quadriculasDaCaixa(caixa, grade);
+  const pecasPorTile = new Map();
+  let baixadas = 0;
+  await emParalelo(quadriculas, 6, async ([ix, iy]) => {
+    const feicoes = await repo.quadricula(ix, iy);
+    const sel = feicoes.filter((f) => f.b === infoBacia.idx && linhasMontante.has(f.row));
+    if (sel.length) pecasPorTile.set(`${ix}_${iy}`, sel);
+    aoProgredir(`Baixando os polígonos da área a montante (${++baixadas}/${quadriculas.length})…`);
+  });
   aoProgredir('Somando os usos…');
-  const u = await repo.usos(infoBacia.cod);
-  const menorDist = (pr) => {
-    let m = Infinity;
-    for (let i = 0; i < pr.length; i += 2) if (vistas.has(pr[i]) && pr[i + 1] < m) m = pr[i + 1];
-    return m;
-  };
+  const indicePontos = indexarBase(base, grade);
+  const distS = new Map(), distF = new Map();            // índice do registro -> menor distância à área (m)
+  for (const [chave, pecas] of pecasPorTile) {
+    const nesta = indicePontos.get(chave);
+    if (!nesta) continue;
+    testarPontos(nesta.s, base.siout, pecas, p.tolerancia, distS);
+    if (base.fisicas) testarPontos(nesta.f, base.fisicas, pecas, p.tolerancia, distF);
+  }
+  const ordenados = (m) => [...m.keys()].sort((a, b) => a - b);   // mantém a ordem original da planilha
+
   const tabelas = regras.tabelasSiout(dic.siout);
-  const S = u.siout, F = u.fisicas;
+  const S = base.siout, F = base.fisicas;
   const usos = [];
   const contagemArea = { iv: new Array(dic.siout.iv.length).fill(0), fo: new Array(dic.siout.fo.length).fill(0), st: new Array(dic.siout.st.length).fill(0) };
   let nAreaS = 0, recIv = 0, recFo = 0, recSt = 0, nSelS = 0;
 
-  for (let k = 0; k < S.id.length; k++) {
-    const d = menorDist(S.pr[k]);
-    if (d > tolDm) continue;
+  for (const k of ordenados(distS)) {
+    const d = distS.get(k);
     nAreaS++;
     contagemArea.iv[S.iv[k]]++; contagemArea.fo[S.fo[k]]++; contagemArea.st[S.st[k]]++;
     const okI = tabelas.iv[S.iv[k]], okF = tabelas.fo[S.fo[k]], okS = tabelas.st[S.st[k]];
@@ -164,14 +203,14 @@ export async function calcularBalanco(params, repo, regrasJson, aoProgredir = ()
         'Vazão média': S.vm[k], 'Vazão janeiro': S.vj[k],
         vazao_media_balanco: S.vm[k], vazao_janeiro_balanco: S.vj[k],
         incluido_por_tolerancia: d > 0, Latitude: S.la[k], Longitude: S.lo[k],
+        coordenada_corrigida: NOMES_CORRECAO[S.cr[k]] ?? null,
         _unidade: S.un[k] ? rotulo(dic.siout.un, S.un[k] - 1) : null,
       });
     }
   }
   let nAreaF = 0, nSelF = 0;
-  for (let k = 0; k < F.id.length; k++) {
-    const d = menorDist(F.pr[k]);
-    if (d > tolDm) continue;
+  for (const k of ordenados(distF)) {
+    const d = distF.get(k);
     nAreaF++;
     const deferido = normalizar(rotulo(dic.fisicas.st, F.st[k])) === 'deferido';
     if (deferido && F.vm[k] !== null) {
@@ -179,11 +218,12 @@ export async function calcularBalanco(params, repo, regrasJson, aoProgredir = ()
       usos.push({
         origem_balanco: 'Portaria física', id_balanco: F.id[k], Processo: F.id[k],
         Tipo: rotulo(dic.fisicas.ti, F.ti[k]), Classificação: rotulo(dic.fisicas.cl, F.cl[k]),
-        Status: rotulo(dic.fisicas.st, F.st[k]), Vazão: F.vm[k], 'Unidade de vazão': rotulo(dic.fisicas.un, F.un[k] ? F.un[k] - 1 : 0) || 'm³/s',
+        Status: rotulo(dic.fisicas.st, F.st[k]), Vazão: F.vm[k], 'Unidade de vazão': F.un[k] ? rotulo(dic.fisicas.un, F.un[k] - 1) : 'm³/s',
         Finalidade: rotulo(dic.fisicas.fi, F.fi[k]), Município: rotulo(dic.fisicas.mu, F.mu[k]),
         Bacia: rotulo(dic.fisicas.ba, F.ba[k]), 'Recurso hidríco': rotulo(dic.fisicas.re, F.re[k]),
         vazao_media_balanco: F.vm[k], vazao_janeiro_balanco: F.vm[k],
         incluido_por_tolerancia: d > 0, Latitude: F.la[k], Longitude: F.lo[k],
+        coordenada_corrigida: NOMES_CORRECAO[F.cr[k]] ?? null,
         _unidade: F.un[k] ? rotulo(dic.fisicas.un, F.un[k] - 1) : null,
       });
     }
@@ -212,6 +252,13 @@ export async function calcularBalanco(params, repo, regrasJson, aoProgredir = ()
       `O valor foi somado como m³/s (igual ao notebook): ${unid.map((x) => `${x.id_balanco} (vazão ${x.vazao_media_balanco}, unidade ${x._unidade})`).join('; ')}. Confira na portaria.`));
   }
 
+  const corrigidos = usos.filter((x) => x.coordenada_corrigida);
+  if (corrigidos.length) {
+    alertas.push(alerta('aviso', `${corrigidos.length} uso(s) com coordenadas corrigidas automaticamente`,
+      corrigidos.map((x) => `${x.id_balanco} (${x.coordenada_corrigida})`).join('; ') +
+      '. A correção foi feita na leitura da planilha; confira no SIOUT se necessário.'));
+  }
+
   // 4) Resumo --------------------------------------------------------------------
   const qref01 = tab.qref[linha], perc = tab.perc[linha];
   const outorgavel = qref01 !== null && perc !== null ? qref01 * perc : null;
@@ -227,24 +274,25 @@ export async function calcularBalanco(params, repo, regrasJson, aoProgredir = ()
     '5. Percentual Outorgável (%)': perc !== null ? perc * 100 : null,
     '6. Vazão de referência (Qref01) (m³/s)': qref01,
     '7. Vazão Outorgável na Minibacia (m³/s)': outorgavel,
-    '8. Total de Usos Considerados': usos.length,
-    '9. Vazão total média demandada nas bacias a montante (m³/s)': media,
-    '10. Diferença entre Qoutorgável e demanda média (m³/s)': outorgavel !== null ? outorgavel - media : null,
-    '11. Comprometimento da vazão outorgável pela demanda média (%)': ok ? (media / outorgavel) * 100 : null,
-    '12. Vazão total demandada nas bacias a montante em janeiro (m³/s)': janeiro,
-    '13. Comprometimento da Vazão Outorgável pela demanda de jan (%)': ok ? (janeiro / outorgavel) * 100 : null,
-    '14. Diferença entre vazão outorgável e demanda em janeiro (m³/s)': outorgavel !== null ? outorgavel - janeiro : null,
+    '8. Vazão Mínima Remanescente (m³/s)': qref01 !== null && outorgavel !== null ? qref01 - outorgavel : null,   // fica no curso d'água
+    '9. Total de Usos Considerados': usos.length,
+    '10. Vazão total média demandada nas bacias a montante (m³/s)': media,
+    '11. Diferença entre Qoutorgável e demanda média (m³/s)': outorgavel !== null ? outorgavel - media : null,
+    '12. Comprometimento da vazão outorgável pela demanda média (%)': ok ? (media / outorgavel) * 100 : null,
+    '13. Vazão total demandada nas bacias a montante em janeiro (m³/s)': janeiro,
+    '14. Comprometimento da Vazão Outorgável pela demanda de jan (%)': ok ? (janeiro / outorgavel) * 100 : null,
+    '15. Diferença entre vazão outorgável e demanda em janeiro (m³/s)': outorgavel !== null ? outorgavel - janeiro : null,
   };
   const resumo = {};
   for (const [k, v] of Object.entries(resumoBruto)) {
-    resumo[k] = typeof v === 'number' && !k.startsWith('2.') && !k.startsWith('8.') ? arred(v, k.includes('(%)') ? 2 : 6) : v;
+    resumo[k] = typeof v === 'number' && !k.startsWith('2.') && !k.startsWith('9.') ? arred(v, k.includes('(%)') ? 2 : 6) : v;
   }
 
   // 5) Diagnóstico (opcional) -----------------------------------------------------
-  const diag = p.processo ? await diagnosticar(p.processo, { repo, dic, regras, tabelas, S, F, menorDist, tolDm }) : null;
+  const diag = p.processo ? diagnosticar(p.processo, { base, dic, regras, tabelas, pecasPorTile, grade, tolerancia: p.tolerancia }) : null;
   if (diag && !diag.localizado) {
-    alertas.push(alerta('aviso', `Processo ${p.processo} não localizado entre os usos desta bacia`,
-      'Confira o número. Ele também pode estar fora da bacia, sem coordenadas ou a consulta SIOUT pode estar desatualizada.'));
+    alertas.push(alerta('aviso', `Processo ${p.processo} não localizado nas planilhas carregadas`,
+      'Confira o número ou se a consulta do SIOUT está atualizada.'));
   }
 
   // 6) Tabelas e dados para o mapa ---------------------------------------------------
@@ -268,27 +316,32 @@ export async function calcularBalanco(params, repo, regrasJson, aoProgredir = ()
     usos_siout: usos.filter((x) => x.origem_balanco === 'Consulta SIOUT').map(quase),
     usos_fisicos: usos.filter((x) => x.origem_balanco === 'Portaria física'),
     diagnostico: diag,
-    gerado_em: indice.gerado_em, consulta_siout_em: indice.consulta_siout_em,
     mapa: {
       ponto: { lat: p.lat, lon: p.lon }, usos: pontos, caixa,
       processo: diag ? [...diag.siout, ...diag.fisicas].filter((x) => x.lat !== null).map((x) => ({ lat: x.lat, lon: x.lon, id: x.cadastro ?? x.processo, entra: x.entra })) : [],
       candidatas: cand.map((c) => c.f.polys),
       inicial: infoCand.has(linha) ? infoCand.get(linha).f.polys : null,
     },
-    _montante: { idxBacia: infoBacia.idx, linhas: linhasMontante, caixa },
+    entrada: base.meta, regras_versao: regrasJson.versao ?? null, geometria_em: indice.gerado_em,
+    parametros: { latitude: p.lat, longitude: p.lon, criterio: p.criterio, raio_m: p.raio, tolerancia_m: p.tolerancia, minibacia_forcada: p.manual },
+    _montante: { idxBacia: infoBacia.idx, linhas: linhasMontante, caixa, pecasPorTile },
   };
 }
 
-async function diagnosticar(numero, { dic, regras, tabelas, S, F, menorDist, tolDm, repo }) {
+function diagnosticar(numero, { base, dic, regras, tabelas, pecasPorTile, grade, tolerancia }) {
   const alvo = soDigitos(numero);
   const res = { processo: numero, siout: [], fisicas: [], localizado: false };
   if (!alvo) return res;
-  const posicao = (d) => {
+  const posicao = (lon, lat) => {
+    const chave = `${Math.floor((lon - grade.lon0) / grade.passo)}_${Math.floor((lat - grade.lat0) / grade.passo)}`;
+    const pecas = pecasPorTile.get(chave);
+    const d = pecas ? distanciaAsPecas(lon, lat, pecas, RAIO_MAX_M) : Infinity;
     if (d === 0) return ['DENTRO da área a montante', null];
-    if (d <= tolDm) return [`no limite da área (a ${(d / 10).toFixed(1)} m); incluído pela tolerância`, null];
-    const t = Number.isFinite(d) ? `FORA da área a montante (a ${(d / 10).toFixed(1)} m do limite)` : 'FORA da área a montante (a mais de 50 m do limite)';
+    if (d <= tolerancia) return [`no limite da área (a ${d.toFixed(1)} m); incluído pela tolerância`, null];
+    const t = Number.isFinite(d) ? `FORA da área a montante (a ${d.toFixed(1)} m do limite)` : `FORA da área a montante (a mais de ${RAIO_MAX_M} m do limite)`;
     return [t, t];
   };
+  const S = base.siout, F = base.fisicas;
   for (let k = 0; k < S.id.length; k++) {
     if (soDigitos(S.id[k]) !== alvo) continue;
     const motivos = [];
@@ -296,23 +349,23 @@ async function diagnosticar(numero, { dic, regras, tabelas, S, F, menorDist, tol
     if (!tabelas.iv[S.iv[k]]) motivos.push(`tipo de intervenção excluído ou não mapeado: '${iv}'`);
     if (!tabelas.fo[S.fo[k]]) motivos.push(`fonte de captação excluída ou não mapeada: '${fo}'`);
     if (!tabelas.st[S.st[k]]) motivos.push(`status excluído ou não mapeado: '${st}' (categoria: ${regras.categoria(normalizar(st))})`);
-    const [situacao, motivo] = posicao(menorDist(S.pr[k]));
+    const [situacao, motivo] = posicao(S.lo[k], S.la[k]);
     if (motivo) motivos.push(motivo);
-    res.siout.push({ cadastro: S.id[k], intervencao: iv, fonte: fo, status: st, lat: S.la[k], lon: S.lo[k], situacao, entra: !motivos.length, motivos });
+    res.siout.push({ cadastro: S.id[k], intervencao: iv, fonte: fo, status: st, lat: S.la[k], lon: S.lo[k], situacao, entra: !motivos.length, motivos, observacao: NOMES_CORRECAO[S.cr[k]] ?? null });
   }
-  for (let k = 0; k < F.id.length; k++) {
+  for (let k = 0; F && k < F.id.length; k++) {
     if (soDigitos(F.id[k]) !== alvo) continue;
     const motivos = [];
     const st = rotulo(dic.fisicas.st, F.st[k]);
     if (normalizar(st) !== 'deferido') motivos.push(`status diferente de 'deferido': '${st}'`);
     if (F.vm[k] === null) motivos.push('vazão ausente ou inválida');
-    const [situacao, motivo] = posicao(menorDist(F.pr[k]));
+    const [situacao, motivo] = posicao(F.lo[k], F.la[k]);
     if (motivo) motivos.push(motivo);
-    res.fisicas.push({ processo: F.id[k], nome: null, status: st, lat: F.la[k], lon: F.lo[k], situacao, entra: !motivos.length, motivos });
+    res.fisicas.push({ processo: F.id[k], nome: null, status: st, lat: F.la[k], lon: F.lo[k], situacao, entra: !motivos.length, motivos, observacao: NOMES_CORRECAO[F.cr[k]] ?? null });
   }
-  for (const [origem, id, st] of await repo.semCoordenadas()) {
+  for (const [origem, id, st, motivoSem] of base.sem) {                 // registros sem coordenadas utilizáveis
     if (soDigitos(id) !== alvo) continue;
-    const item = { situacao: null, entra: false, motivos: ['coordenadas ausentes ou inválidas'], lat: null, lon: null, status: st };
+    const item = { situacao: null, entra: false, motivos: [`coordenadas ausentes ou inválidas (${motivoSem})`], lat: null, lon: null, status: st, observacao: null };
     if (origem === 0) res.siout.push({ cadastro: id, intervencao: '—', fonte: '—', ...item });
     else res.fisicas.push({ processo: id, nome: null, ...item });
   }
@@ -321,23 +374,14 @@ async function diagnosticar(numero, { dic, regras, tabelas, S, F, menorDist, tol
 }
 
 /**
- * Baixa, quadrícula por quadrícula, os polígonos da área a montante. Chama aoQuadricula(polígonos)
- * a cada quadrícula pronta (para o mapa ir se preenchendo). Devolve o número de quadrículas.
+ * Entrega, quadrícula por quadrícula, os polígonos da área a montante (já baixados durante o cálculo).
+ * Chama aoQuadricula(polígonos, feitas, total) com pequenas pausas para o mapa ir se preenchendo.
  */
-export async function carregarAreaMontante(repo, resultado, aoQuadricula, simultaneas = 6) {
-  const indice = await repo.indice();
-  const { idxBacia, linhas, caixa } = resultado._montante;
-  const lista = quadriculasDaCaixa(caixa, indice.grade);
-  let proximo = 0;
-  async function trabalhador() {
-    while (proximo < lista.length) {
-      const [ix, iy] = lista[proximo++];
-      const feicoes = await repo.quadricula(ix, iy);
-      const polis = [];
-      for (const f of feicoes) if (f.b === idxBacia && linhas.has(f.row)) polis.push(...f.polys);
-      if (polis.length) aoQuadricula(polis, proximo, lista.length);
-    }
+export async function carregarAreaMontante(repo, resultado, aoQuadricula) {
+  const lista = [...resultado._montante.pecasPorTile.values()];
+  for (let i = 0; i < lista.length; i++) {
+    aoQuadricula(lista[i].flatMap((f) => f.polys), i + 1, lista.length);
+    await new Promise((r) => setTimeout(r));
   }
-  await Promise.all(Array.from({ length: Math.min(simultaneas, lista.length) }, trabalhador));
   return lista.length;
 }
